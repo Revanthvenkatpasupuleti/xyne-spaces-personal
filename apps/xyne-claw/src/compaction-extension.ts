@@ -24,11 +24,13 @@
 
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { compact, estimateTokens } from "@earendil-works/pi-coding-agent";
+import { refTokenAdjustment } from "./data-plane.js";
 import { buildJevCompaction } from "./xor-compaction.js";
 import { recordJudgeOutcome } from "./judge-trace.js";
 import { optEnabled } from "./optimizations.js";
 import { metric } from "./metrics.js";
 import { currentRunTask } from "./run-context.js";
+import { recordingStreamFn } from "./llm-usage.js";
 
 import { createLogger } from "./logger.js";
 const log = createLogger("compaction-extension");
@@ -72,7 +74,7 @@ function keptTail(branchEntries: Entry[], firstKeptEntryId: string | undefined):
   for (let i = idx; i < branchEntries.length; i++) {
     const e = branchEntries[i];
     if (e?.type === "message" && e.message) {
-      tokens += estimateTokens(e.message as Parameters<typeof estimateTokens>[0]);
+      tokens += estimateTokens(e.message as Parameters<typeof estimateTokens>[0]) + refTokenAdjustment(e.message);
       messages.push(e.message);
     }
   }
@@ -266,6 +268,8 @@ export const compactionExtension: ExtensionFactory = (pi) => {
           auth.headers ?? {},
           undefined,
           signal,
+          undefined,
+          recordingStreamFn({ purpose: "compaction" }),
         );
       } finally {
         // No session label: ExtensionContext carries no session id, so

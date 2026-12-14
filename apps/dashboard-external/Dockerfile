@@ -13,7 +13,10 @@ WORKDIR /repo
 
 # Manifests + lockfile first so the install layer caches independently of source.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
+COPY patches ./patches
 COPY packages/shared/package.json            packages/shared/
+COPY packages/spec/package.json         packages/spec/
+COPY packages/transform/package.json         packages/transform/
 COPY packages/icons/package.json             packages/icons/
 COPY apps/dashboard/package.json             apps/dashboard/
 COPY apps/dashboard-external/package.json    apps/dashboard-external/
@@ -28,7 +31,9 @@ RUN pnpm install --frozen-lockfile --prod=false --ignore-scripts \
       --filter xyne-spaces-dashboard-external... --filter xyne-spaces-dashboard...
 
 COPY packages/shared packages/shared
-RUN pnpm --filter @xyne/shared run build
+COPY packages/spec packages/spec
+COPY packages/transform packages/transform
+RUN pnpm --filter @xyne/spec --filter @xyne/transform --filter @xyne/shared run build
 
 # dashboard/src imports @xyne/icons (workspace dep of dashboard), consumed from dist/
 COPY packages/icons packages/icons
@@ -36,6 +41,13 @@ RUN pnpm --filter @xyne/icons run build
 
 # dashboard/src is aliased as @/ in vite.config.ts
 COPY apps/dashboard/src apps/dashboard/src
+COPY apps/dashboard/postcss.config.js apps/dashboard/postcss.config.js
+
+# Claw transit's browser side, imported by relative path from dashboard/src (and the citation
+# sanitizer and canonical JSON it uses).
+COPY packages/xyne-claw-shared/browser packages/xyne-claw-shared/browser
+COPY packages/xyne-claw-shared/src/citation-sanitizer.ts packages/xyne-claw-shared/src/citation-sanitizer.ts
+COPY packages/xyne-claw-shared/src/mcp/canonical-json.ts packages/xyne-claw-shared/src/mcp/canonical-json.ts
 
 # Copy remaining source LAST to maximise layer caching
 COPY apps/dashboard-external apps/dashboard-external

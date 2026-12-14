@@ -49,7 +49,7 @@ def create_ticket_creation_tool(room_context: dict, event_emitter):
                 else f"I've prepared a ticket titled '{title}' and suggested assigning it to {assigned_to_name}. Please review and confirm."
             )
             await announce(message)
-            logger.info(f"tool_execution_announcement_sent | tool=create_ticket, message_preview={message[:50]}")
+            logger.info(f"tool_execution_announcement_sent | tool=create_ticket")
 
         try:    
             backend_url = room_context.get("backend_url")
@@ -86,7 +86,7 @@ def create_ticket_creation_tool(room_context: dict, event_emitter):
             await event_emitter("AI_ACTION", create_ticket_action)
             logger.info(f"tool_action_event_emitted | tool=create_ticket, action=CREATE_TICKET")
 
-            logger.info(f"tool_create_ticket_started | title_preview={title[:50]}, board_id={board_id}, assigned_to={assigned_to_name}")
+            logger.info(f"tool_create_ticket_started | board_id={board_id}")
             
             # Format response for voice
             assigned_msg = f" to be assigned to {assigned_to_name}" if assigned_to_name else ""
@@ -175,7 +175,7 @@ def create_get_my_tickets_tool(room_context: dict):
                     logger.warning(f"tool_user_identity_unknown | tool=get_my_tickets, reason=multiple_participants, participants={list(non_ai_participants.keys())}")
                     return f"I need to know who is asking. Are you {participant_names}?"
 
-            url = f"{backend_url}/api/transcriptionAgent/{call_id}/my-tickets"
+            url = f"{backend_url}/internal/transcription-agent/{call_id}/my-tickets"
             headers = {
                 "x-api-key": api_key,
                 "Content-Type": "application/json",
@@ -292,7 +292,7 @@ def create_invite_user_tool(room_context: dict, event_emitter):
             existing_participant_ids = list(participant_map.values())
 
             # Search for users matching the name
-            url = f"{backend_url}/api/transcriptionAgent/{call_id}/search-users"
+            url = f"{backend_url}/internal/transcription-agent/{call_id}/search-users"
             headers = {
                 "x-api-key": api_key,
                 "Content-Type": "application/json",

@@ -5,7 +5,8 @@ const MCP_ICON_BASE = '/assets/mcp';
 const EXTENSIONS = ['png', 'svg'] as const;
 const MCP_TRANSPARENT = new Set(['xyne-spaces']);
 
-const SIZE: Record<'sm' | 'md' | 'lg', string> = {
+const SIZE: Record<'xs' | 'sm' | 'md' | 'lg', string> = {
+  xs: 'size-5 rounded-md p-0.5 text-[8px]',
   sm: 'size-7 rounded-lg p-1 text-[10px]',
   md: 'size-10 rounded-lg p-1.5 text-xs',
   lg: 'size-11 rounded-xl p-2 text-xs',
@@ -37,7 +38,7 @@ export function McpLogo({
     return (
       <div
         className={cn(
-          'flex shrink-0 items-center justify-center border border-border font-semibold text-muted-foreground shadow-sm',
+          'flex shrink-0 items-center justify-center border border-border font-semibold text-muted-foreground shadow-xs',
           SIZE[size],
           background,
         )}
@@ -56,7 +57,7 @@ export function McpLogo({
       aria-hidden='true'
       onError={() => setAttempt(next => next + 1)}
       className={cn(
-        'shrink-0 border border-border object-contain shadow-sm',
+        'shrink-0 border border-border object-contain shadow-xs',
         SIZE[size],
         background,
       )}

@@ -21,6 +21,8 @@ from transcription import (
 )
 from infra import WebhookNotifier, GCSBucketProvider, S3BucketProvider
 from infra.call_session import CallSessionError, fetch_call_session
+from infra.agent_transit import check_config as check_agent_transit_config
+from transcription.sealed import AVAILABLE as TRANSCRIPT_SEALING_AVAILABLE
 from history import ConversationStore
 from ai import AISessionManager
 from orchestration import CleanupManager, ParticipantTracker, RoomLifecycle
@@ -128,7 +130,8 @@ async def entrypoint(ctx: JobContext):
         except Exception as e:
             logger.error(f"[Google STT] Failed to setup credentials: {e}")
     else:
-        logger.warning("[Google STT] Credentials not provided")
+        # No key: Google STT uses Application Default Credentials (Workload Identity on GKE).
+        logger.info("[Google STT] No key configured; using Application Default Credentials if available")
     
     # Get the room name (call_id) for file storage
     call_id = ctx.room.name
@@ -154,7 +157,11 @@ async def entrypoint(ctx: JobContext):
         logger.error(f"call_session_unavailable | error={e}, action=not_joining")
         ctx.shutdown(reason="call_session_unavailable")
         return
-    logger.info(f"call_session_ready | encrypted={call_session.call_key is not None}")
+    transcript_key = call_session.transcript_key
+    logger.info(
+        f"call_session_ready | encrypted={call_session.call_key is not None}, "
+        f"transcript_sealed={transcript_key is not None}, sealing_required={config.transcript_sealing_required}"
+    )
 
     # Initialize conversation store (Redis-backed, without OpenAI client yet)
     conversation_store = None
@@ -181,6 +188,8 @@ async def entrypoint(ctx: JobContext):
             ttl=config.conversation_ttl,
             max_history=config.max_conversation_history,
             openai_client=None,  # Will be set after AI manager initializes
+            transcript_key=transcript_key,
+            require_sealed=config.transcript_sealing_required,
             model=config.azure_openai_model,  # Use same model as agent
         )
         logger.info(f"redis_connected | host=REDACTED, port=REDACTED, ttl=REDACTED")
@@ -255,6 +264,8 @@ async def entrypoint(ctx: JobContext):
         flush_every_n=config.transcript_flush_every_n,
         base_load_max_retries=config.transcript_base_load_max_retries,
         base_load_backoff_cap_s=config.transcript_base_load_backoff_cap_s,
+        transcript_key=transcript_key,
+        require_sealed=config.transcript_sealing_required,
     )
 
     identified_storage = None
@@ -268,6 +279,8 @@ async def entrypoint(ctx: JobContext):
             flush_every_n=config.transcript_flush_every_n,
             base_load_max_retries=config.transcript_base_load_max_retries,
             base_load_backoff_cap_s=config.transcript_base_load_backoff_cap_s,
+            transcript_key=transcript_key,
+            require_sealed=config.transcript_sealing_required,
         )
         logger.info("identified_transcript_storage_initialized | diarization_enabled=true")
     else:
@@ -288,7 +301,9 @@ async def entrypoint(ctx: JobContext):
     #     logger.warning(f"azure_services_failed | error=initialization_failed, fallback=ai_disabled")
     
     # Set OpenAI client in conversation store for LLM-based compaction
-    if conversation_store and ai_manager.llm:
+    # A sealed call's history never goes to an LLM from here: compaction would send it to Azure
+    # directly, outside the egress proxy. It is compacted without an LLM instead.
+    if conversation_store and ai_manager.llm and transcript_key is None and not config.transcript_sealing_required:
         from openai import AsyncAzureOpenAI
         # Create AsyncAzureOpenAI client reusing the same config as ai_manager
         conversation_store.openai_client = AsyncAzureOpenAI(
@@ -344,7 +359,10 @@ async def entrypoint(ctx: JobContext):
         """Handle data messages from frontend for AI voice toggle and control requests"""
         try:
             payload = json.loads(data_packet.data.decode("utf-8"))
-            
+            # A control message naming another agent (a voice agent such as Xyne Colleague) isn't for us.
+            if payload.get("agent") not in (None, ctx.room.local_participant.identity):
+                return
+
             # Get participant info from data packet
             participant = data_packet.participant
             participant_id = participant.identity if participant else None
@@ -529,7 +547,7 @@ async def entrypoint(ctx: JobContext):
     async def announce_tool(message: str):
         """Helper to make the agent speak any announcement"""
         if ai_manager.agent_session:
-            logger.info(f"Announcing tool usage: {message}")
+            logger.info("tool_usage_announced")
             try:
                 # say() returns a SpeechHandle synchronously, no need to await/create_task
                 ai_manager.agent_session.say(message)
@@ -558,10 +576,8 @@ async def entrypoint(ctx: JobContext):
     # Initialize cleanup manager
     participant_tracker = ParticipantTracker()
     
-    # Note: We'll pass stt_tasks after RoomLifecycle creates them
     cleanup_manager = CleanupManager(
         call_id=call_id,
-        stt_tasks={},  # Will be updated by room_lifecycle
         storage=transcription_storage,
         webhook=webhook,
         room=ctx.room,
@@ -579,8 +595,6 @@ async def entrypoint(ctx: JobContext):
         ai_manager=ai_manager,
     )
     
-    # Update cleanup manager with stt_tasks reference (empty for MultiUserTranscriber)
-    cleanup_manager.stt_tasks = room_lifecycle.get_stt_tasks()
     # Cleanup waits for the transcriber's last speech and final eval batch before it flushes
     cleanup_manager.transcriber_drain = multi_user_transcriber.drain
     
@@ -640,6 +654,13 @@ def start_health_server_background():
 
 
 if __name__ == "__main__":
+    # A broken agent transit key config stops the worker here, not at the first encrypted call.
+    check_agent_transit_config()
+    # Sealing needs the private xyne_object_crypto (vendor/*.whl in the private build). An image
+    # built without it would otherwise refuse every sealed call, or store nothing.
+    if config.transcript_sealing_required and not TRANSCRIPT_SEALING_AVAILABLE:
+        raise SystemExit("TRANSCRIPT_SEALING_REQUIRED=true but xyne_object_crypto is not installed")
+
     # Start health server in background
     start_health_server_background()
 
@@ -655,4 +676,6 @@ if __name__ == "__main__":
         agent_name=config.transcription_agent_name,
         shutdown_process_timeout=60.0,
         job_memory_warn_mb=4096,
+        # Decrypts the agent transit key once in the forkserver; job processes inherit it.
+        preload_modules=["infra.agent_transit_preload"],
     ))

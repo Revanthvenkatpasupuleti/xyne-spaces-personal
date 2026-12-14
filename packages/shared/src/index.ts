@@ -28,6 +28,8 @@ export * from './types/callChat';
 export * from './utils/etaCalculation';
 export * from './utils/formFieldBranching';
 export * from './utils/formFieldOptions';
+export * from './utils/formEntityValueColumns';
+export * from './zero/dynamicFieldFilterConditions';
 export * from './utils/slaCalculator';
 export * from './utils/relatedContextDraft';
 export * from './utils/project';
@@ -40,6 +42,7 @@ export * from './utils/recordingAccess';
 export * from './utils/origins';
 export * from './utils/linkPreviewParser';
 export * from './utils/messageContent';
+export * from './utils/mentionShorthand';
 export * from './utils/flowCardLabel';
 export * from './utils/ticketMetadata';
 export * from './utils/ticketDescription';
@@ -52,6 +55,7 @@ export * from './release/releaseReport';
 export * from './utils/notificationKeywords';
 export * from './utils/hostControls';
 export * from './utils/slashCommandArtifact';
+export * from './utils/messageFrontmatter';
 export {
   parseTicketMd,
   serializeTicketMd,
@@ -67,10 +71,7 @@ export * from './types/research';
 export * from './tickets';
 export * from './nudges';
 export * from './crypto/index.js';
-export * from './enc-contracts/index.js';
-export * from './encryption-transformation/index.js';
 export * from './templates/callInvitation';
-export * from './templates/callInvitationIcs';
 export * from './templates/callSummary';
 export * from './templates/summaryTemplateSections';
 export * from './types/flowUI';

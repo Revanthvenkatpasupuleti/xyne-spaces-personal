@@ -16,11 +16,19 @@ const deploymentValue = (name: string): string => {
   return typeof fromPackage === 'string' ? fromPackage : '';
 };
 
+// Build settings that come only from the build file (build.*.json `extraMetadata`,
+// baked into package.json by electron-builder), never from the environment.
+const buildFileValue = (name: string): string => {
+  const fromPackage: unknown = packageJson[name];
+  return typeof fromPackage === 'string' ? fromPackage : '';
+};
+
 export interface AppConfig {
   BACKEND_URL: string;
   MTLS_BACKEND_URL: string;
   MTLS_FRONTEND_URL: string;
-  MTLS_IDENTITY_NAME: string;
+  MTLS_IDENTITY_LABEL: string;     // Keychain label and CSR placeholder; the server sets the certificate subject
+  DEVICE_CA_FILE: string;           // File under certs/ holding the CA that issues device certificates (XYNE_DEVICE_CA_FILE in the build file)
   UNPROTECTED_URL: string;
   FRONTEND_URL: string;
   CLAW_AUTH_URL: string;
@@ -35,7 +43,6 @@ export interface AppConfig {
     title: string;
   };
   enableMtls: boolean;
-  loginTempHeader?: boolean;
   useBundledUI: boolean;
   sendLogs: boolean;
   enableOtelMetrics: boolean;
@@ -49,7 +56,8 @@ const devConfig: AppConfig = {
   BACKEND_URL: 'http://localhost:3001',
   MTLS_BACKEND_URL: 'http://localhost:3000',
   MTLS_FRONTEND_URL: 'http://localhost:5174',
-  MTLS_IDENTITY_NAME: 'Web Simulation Client',
+  MTLS_IDENTITY_LABEL: 'com.xyne.spaces.dev.mtls',
+  DEVICE_CA_FILE: 'ca.cert',
   UNPROTECTED_URL: 'http://localhost:4001',
   FRONTEND_URL: 'http://localhost:5173',
   CLAW_AUTH_URL: 'http://localhost:3003',
@@ -77,7 +85,8 @@ const prodConfig: AppConfig = {
   BACKEND_URL: deploymentValue('XYNE_BACKEND_URL'),
   MTLS_BACKEND_URL: deploymentValue('XYNE_MTLS_BACKEND_URL'),
   MTLS_FRONTEND_URL: deploymentValue('XYNE_MTLS_FRONTEND_URL'),
-  MTLS_IDENTITY_NAME: 'Web Simulation Client',
+  MTLS_IDENTITY_LABEL: 'com.xyne.spaces.mtls',
+  DEVICE_CA_FILE: buildFileValue('XYNE_DEVICE_CA_FILE'),
   UNPROTECTED_URL: deploymentValue('XYNE_UNPROTECTED_URL'), // Non-mTLS endpoint only reserved for pre-enrollment logs and metrics
   FRONTEND_URL: deploymentValue('XYNE_FRONTEND_URL'),
   CLAW_AUTH_URL: deploymentValue('XYNE_CLAW_AUTH_URL'),
@@ -95,7 +104,6 @@ const prodConfig: AppConfig = {
   useBundledUI: false,
   sendLogs: true,
   enableOtelMetrics: true,
-  loginTempHeader: true,
   RELEASE_CONFIG_URL: deploymentValue('RELEASE_CONFIG_URL'),
   UI_ZIP_URL: deploymentValue('UI_ZIP_URL'),
   uiUpdateCheckIntervalMs: 15 * 60 * 1000, // 15 minutes for prod
@@ -106,7 +114,8 @@ const sandboxConfig: AppConfig = {
   BACKEND_URL: deploymentValue('XYNE_BACKEND_URL'),
   MTLS_BACKEND_URL: deploymentValue('XYNE_MTLS_BACKEND_URL'),
   MTLS_FRONTEND_URL: deploymentValue('XYNE_MTLS_FRONTEND_URL'),
-  MTLS_IDENTITY_NAME: 'Web Simulation Client Sandbox',
+  MTLS_IDENTITY_LABEL: 'com.xyne.spaces.sandbox.mtls',
+  DEVICE_CA_FILE: buildFileValue('XYNE_DEVICE_CA_FILE'),
   UNPROTECTED_URL: deploymentValue('XYNE_UNPROTECTED_URL'), // Non-mTLS endpoint only reserved for pre-enrollment logs and metrics
   FRONTEND_URL: deploymentValue('XYNE_FRONTEND_URL'),
   CLAW_AUTH_URL: deploymentValue('XYNE_CLAW_AUTH_URL'),

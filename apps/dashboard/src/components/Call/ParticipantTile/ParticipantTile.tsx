@@ -13,6 +13,7 @@ import { getAvatarColors } from '../ParticipantAvatar/avatarColors';
 import { cn } from '../../../utils/classNames';
 import { useProfilePictureUrl } from '../../../hooks/useProfilePicture';
 import { isScreenShareActive } from '../../../utils/livekitScreenShare';
+import { isTranscriptionAgentIdentity } from '../../../utils/livekitAgent';
 import CompactActionsMenu from '../../ui/CompactActionsMenu';
 import { SlashedBot } from '../CallPrivacyIndicator/CallPrivacyIndicator';
 import { BackgroundPicker } from '../BackgroundPicker/BackgroundPicker';
@@ -82,9 +83,15 @@ export function ParticipantTile({
   const cornerHasControl =
     showBlurToggle || (participant.isLocal && !isScreenShare && !!onToggleHandRaise);
 
-  // Check if this is the AI agent participant
-  const isAIAgent = participant.identity.startsWith('agent-');
-  const isControlled = isAIAgent && aiController;
+  // Check if this is the transcription agent (voice agents get an ordinary tile)
+  const isAIAgent = isTranscriptionAgentIdentity(participant.identity);
+  // A voice agent (e.g. Xyne Colleague) shows who talks to it the way Xyne Automatic's tile does.
+  const voiceAgentController = useSelector(
+    roomActor,
+    state => state.context.voiceAgents[participant.identity]?.controller ?? null,
+  );
+  const controlledBy = isAIAgent ? aiController : voiceAgentController;
+  const isControlled = (isAIAgent && aiController) || !!voiceAgentController;
   const canPin = !!onExpand && !isScreenShare && !compact && !isAIAgent;
 
   // Host detection + host name for the agent-tile menu: the backend stamps the
@@ -262,7 +269,7 @@ export function ParticipantTile({
               data-track-category='CALLS'
               data-track-name='Expand_Participant_Tile'
               data-track-metadata={JSON.stringify({ participantIdentity: participant.identity })}
-              className='flex h-7 items-center gap-1 rounded-full px-2 text-xs font-medium text-white outline-none transition-colors hover:bg-white/15 focus-visible:ring-2 focus-visible:ring-white/60'
+              className='flex h-7 items-center gap-1 rounded-full px-2 text-xs font-medium text-white outline-hidden transition-colors hover:bg-white/15 focus-visible:ring-2 focus-visible:ring-white/60'
             >
               <Pin className='h-3.5 w-3.5' />
               <span>Pin</span>
@@ -297,7 +304,7 @@ export function ParticipantTile({
                       testId: 'remove-agent-menu-item-disabled',
                       customContent: (
                         <div className='flex max-w-[16rem] items-start gap-2.5 px-3 py-2'>
-                          <SlashedBot className='mt-0.5 h-4 w-4 flex-shrink-0 text-muted-foreground' />
+                          <SlashedBot className='mt-0.5 h-4 w-4 shrink-0 text-muted-foreground' />
                           <div className='min-w-0 text-xs leading-snug text-muted-foreground'>
                             Please ask{' '}
                             <span className='font-semibold text-foreground'>
@@ -473,7 +480,7 @@ export function ParticipantTile({
           align='end'
           sideOffset={8}
           collisionPadding={8}
-          className='z-[90] rounded-xl border-0 bg-[#1e1f20] p-0 text-[#e3e3e3] shadow-2xl ring-1 ring-white/10'
+          className='z-90 rounded-xl border-0 bg-[#1e1f20] p-0 text-[#e3e3e3] shadow-2xl ring-1 ring-white/10'
           trigger={
             <button
               type='button'
@@ -533,12 +540,12 @@ export function ParticipantTile({
           data-track-name='TOGGLE_HAND_RAISE_TILE'
           data-track-metadata={JSON.stringify({ raised: !isHandRaised })}
           className={cn(
-            'absolute z-10 flex items-center justify-center rounded-full shadow-md outline-none transition-colors focus-visible:ring-2 focus-visible:ring-white/60',
+            'absolute z-10 flex items-center justify-center rounded-full shadow-md outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-white/60',
             compact ? 'bottom-1 p-1' : 'bottom-1 p-1.5 sm:bottom-2 sm:p-2',
             // Camera on → blur button holds the corner, so offset left; else take the corner.
             hasVideo
               ? compact
-                ? 'right-[1.625rem]'
+                ? 'right-6.5'
                 : 'right-10 sm:right-12'
               : compact
                 ? 'right-1'
@@ -563,9 +570,9 @@ export function ParticipantTile({
               : 'top-1 right-1 sm:top-2 sm:right-2 text-[9px] sm:text-[10px]',
           )}
         >
-          {requestedAiController
+          {isAIAgent && requestedAiController
             ? `Requested control from ${aiController?.name}`
-            : `Acquired by ${aiController?.name}`}
+            : `Acquired by ${controlledBy?.name}`}
         </div>
       )}
 

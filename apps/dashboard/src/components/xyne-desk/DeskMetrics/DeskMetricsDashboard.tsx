@@ -12,8 +12,7 @@ import {
   BarChart4,
   AlertCircle,
   Check,
-  // Disabled (LLM)
-  // Sparkles,
+  Sparkles,
   ChevronLeft,
   ChevronRight,
   ChevronDown,
@@ -34,25 +33,29 @@ import { Popover } from '../../ui/Popover';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../ui/Select';
 import { Checkbox } from '../../ui/Checkbox/Checkbox';
 import {
-  // Disabled (LLM)
-  // AICategorySubmenu,
+  AICategorySubmenu,
   DynamicFieldSubmenu,
   PrioritySubmenu,
   StagesSubmenu,
   UserSubmenu,
   UserGroupSubmenu,
 } from '../../Tickets/TicketFilters/Submenus';
-// Disabled (LLM)
-// import { classificationApi } from '../../../api/classificationApi';
+import { classificationApi } from '../../../api/classificationApi';
 import { getIconForFieldType } from '../../Tickets/TicketFilters/fieldTypeIcons';
 import { DeskMetricsDateRangePicker, matchPreset } from './DeskMetricsDateRangePicker';
 import {
+  DISPOSED_HEADERS,
   SUB_ISSUE_COLUMN,
   customFieldColumns,
   customFieldValue,
+  disposedCells,
   formatHms,
-  formatStageMove,
-  formatStageMoves,
+  formatTicketDate,
+  formatTicketTime,
+  lastMoveInto,
+  movedIntoStages,
+  stageMoveCells,
+  stageMoveHeaders,
   subIssueFields,
 } from './ticketColumns';
 import { isGuestVisible } from './guestVisibility';
@@ -255,15 +258,6 @@ export const formatDuration = (seconds: number | null): string => {
 const ageInDays = (createdAtMs: number): number =>
   Math.max(0, Math.floor((Date.now() - createdAtMs) / DAY_MS));
 
-// Created At / Resolved At, likewise shared by the table and its CSV export.
-const formatTicketTimestamp = (epochMs: number): string =>
-  new Date(epochMs).toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-
 const HOUR_S = 3600;
 const DAY_S = 86400;
 // Recharts spaces ticks evenly in seconds, landing on values like 45000 ("1d 13h").
@@ -306,9 +300,6 @@ const tickIntervalFor = (pointCount: number): number => {
   if (pointCount <= 31) return 4;
   return Math.floor(pointCount / 6);
 };
-
-/** Moves listed in a table cell before the rest collapse into "+N more". */
-const MAX_STAGE_MOVES_SHOWN = 4;
 
 interface SeriesChart {
   rows: Array<Record<string, number | string>>;
@@ -439,13 +430,19 @@ const trendLabels = (
   });
 };
 
-const downloadCsv = (tickets: DeskMetricsTicketRow[]): string => {
+const downloadCsv = (
+  tickets: DeskMetricsTicketRow[],
+  channelNameOf: (channelId: string) => string,
+  stageOrder: readonly string[],
+): string => {
   const filename = 'desk-metrics.csv';
   const customKeys = customFieldColumns(tickets);
+  const moveStages = movedIntoStages(tickets, stageOrder);
   const headers = [
     'ID',
     'Title',
     'Assignee',
+    'Channel',
     'Priority',
     'Stage',
     'Status',
@@ -453,17 +450,19 @@ const downloadCsv = (tickets: DeskMetricsTicketRow[]): string => {
     'RT',
     'CSAT',
     'Tags',
+    'Merged',
     ...customKeys,
-    'Created At',
-    'Resolved At',
-    'Resolved By',
-    'Stage Movement',
+    'Created Date',
+    'Created Timestamp',
+    ...DISPOSED_HEADERS,
+    ...stageMoveHeaders(moveStages),
     'Age',
   ];
   const rows = tickets.map(t => [
     t.xyneId ?? t.ticketId.slice(0, 8),
     `"${(t.title ?? '').replace(/"/g, '""')}"`,
     `"${(t.assigneeName ?? 'Unassigned').replace(/"/g, '""')}"`,
+    `"${channelNameOf(t.channelId).replace(/"/g, '""')}"`,
     t.priority,
     `"${(t.stageName ?? '—').replace(/"/g, '""')}"`,
     t.statusV2,
@@ -474,15 +473,19 @@ const downloadCsv = (tickets: DeskMetricsTicketRow[]): string => {
       .map(tg => `${tg.tagCategory}:${tg.tag}`)
       .join('; ')
       .replace(/"/g, '""')}"`,
+    t.hasMergedTickets ? 'Yes' : 'No',
     ...customKeys.map(k => `"${customFieldValue(t.customFields, k).replace(/"/g, '""')}"`),
-    `"${formatTicketTimestamp(t.createdAt)}"`,
-    t.resolvedAt !== null ? `"${formatTicketTimestamp(t.resolvedAt)}"` : '—',
-    `"${(t.resolvedByName ?? '—').replace(/"/g, '""')}"`,
-    `"${(formatStageMoves(t.stageMoves) || '—').replace(/"/g, '""')}"`,
+    formatTicketDate(t.createdAt),
+    formatTicketTime(t.createdAt),
+    ...disposedCells(t).map(value => `"${value.replace(/"/g, '""')}"`),
+    ...moveStages
+      .flatMap(stage => stageMoveCells(lastMoveInto(t.stageMoves, stage)))
+      .map(value => `"${value.replace(/"/g, '""')}"`),
     `${ageInDays(t.createdAt)}d`,
   ]);
   const csv = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  // The BOM tells Excel the file is UTF-8; without it "—" and non-English text show as junk.
+  const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -494,8 +497,8 @@ const downloadCsv = (tickets: DeskMetricsTicketRow[]): string => {
 
 const agentDisplayName = (row: DeskMetricsAgentRow): string => row.assigneeName ?? 'Unassigned';
 
-const resolvedRate = (row: DeskMetricsAgentRow): number | null =>
-  row.assigned > 0 ? row.resolved / row.assigned : null;
+const disposedRate = (row: DeskMetricsAgentRow): number | null =>
+  row.assigned > 0 ? row.disposed / row.assigned : null;
 
 const getAgentStageCount = (row: DeskMetricsAgentRow, stageName: string): number =>
   row.stageCounts
@@ -527,10 +530,8 @@ const downloadAgentCsv = (agents: DeskMetricsAgentRow[]): string => {
     'Agent',
     'Assigned',
     ...stageNames.map(stageName => `Stage: ${stageName}`),
-    'Responded',
-    'Resolved',
-    'Reopened',
-    'Resolved %',
+    'Total Disposed',
+    'Disposed %',
     'Avg FRT',
     'Avg RT',
     'CSAT',
@@ -539,14 +540,12 @@ const downloadAgentCsv = (agents: DeskMetricsAgentRow[]): string => {
     'Replies Sent',
   ];
   const rows = agents.map(a => {
-    const rate = resolvedRate(a);
+    const rate = disposedRate(a);
     return [
       `"${agentDisplayName(a).replace(/"/g, '""')}"`,
       a.assigned,
       ...stageNames.map(stageName => getAgentStageCount(a, stageName)),
-      a.responded,
-      a.resolved,
-      a.reopened,
+      a.disposed,
       rate !== null ? `${Math.round(rate * 100)}%` : '',
       formatHms(a.avgFrtSeconds),
       formatHms(a.avgRtSeconds),
@@ -557,7 +556,8 @@ const downloadAgentCsv = (agents: DeskMetricsAgentRow[]): string => {
     ];
   });
   const csv = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  // The BOM tells Excel the file is UTF-8; without it "—" and non-English text show as junk.
+  const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -569,15 +569,13 @@ const downloadAgentCsv = (agents: DeskMetricsAgentRow[]): string => {
 
 type AgentMetricSortKey =
   | 'assigned'
-  | 'responded'
-  | 'resolved'
-  | 'reopened'
+  | 'disposed'
   | 'avgFrtSeconds'
   | 'avgRtSeconds'
   | 'csatAvgScore'
   | 'emailReplies';
 
-type AgentSortKey = 'assigneeName' | AgentMetricSortKey | 'resolvedRate' | `stage:${string}`;
+type AgentSortKey = 'assigneeName' | AgentMetricSortKey | 'disposedRate' | `stage:${string}`;
 
 const AGENT_COLUMNS: Array<{
   key: AgentSortKey;
@@ -593,24 +591,13 @@ const AGENT_COLUMNS: Array<{
     title: 'Tickets created in this range that are currently assigned to this agent',
   },
   {
-    key: 'responded',
-    label: 'Responded',
+    key: 'disposed',
+    label: 'Total Disposed',
     numeric: true,
-    title: 'Assigned tickets with a recorded first response',
+    title:
+      'Assigned tickets no longer open or in progress, e.g. PENDING, RESOLVED or CLOSED (any stage whose status is not To Do or Started)',
   },
-  {
-    key: 'resolved',
-    label: 'Resolved',
-    numeric: true,
-    title: 'Of those, how many reached a resolved stage',
-  },
-  {
-    key: 'reopened',
-    label: 'Reopened',
-    numeric: true,
-    title: 'Distinct assigned tickets reopened at least once within this range',
-  },
-  { key: 'resolvedRate', label: 'Resolved %', numeric: true },
+  { key: 'disposedRate', label: 'Disposed %', numeric: true, title: 'Total Disposed ÷ Assigned' },
   { key: 'avgFrtSeconds', label: 'Avg FRT', numeric: true, title: 'Average first response time' },
   { key: 'avgRtSeconds', label: 'Avg RT', numeric: true, title: 'Average resolution time' },
   { key: 'csatAvgScore', label: 'CSAT', numeric: true },
@@ -624,7 +611,7 @@ const AGENT_COLUMNS: Array<{
 
 const agentSortValue = (row: DeskMetricsAgentRow, key: AgentSortKey): string | number | null => {
   if (key === 'assigneeName') return agentDisplayName(row);
-  if (key === 'resolvedRate') return resolvedRate(row);
+  if (key === 'disposedRate') return disposedRate(row);
   if (key.startsWith('stage:')) return getAgentStageCount(row, key.slice('stage:'.length));
   return row[key as AgentMetricSortKey];
 };
@@ -758,7 +745,7 @@ const MetricsAgentTable = ({
       <div className='overflow-x-auto'>
         <table className='w-full text-sm'>
           <thead>
-            <tr className='border-b border-desk-border/60 text-left dark:border-border/60'>
+            <tr className='border-b text-left dark:border-border/60'>
               {agentColumns.map(col => (
                 <th
                   key={col.key}
@@ -795,12 +782,12 @@ const MetricsAgentTable = ({
           </thead>
           <tbody>
             {pageRows.map((row, i) => {
-              const rate = resolvedRate(row);
+              const rate = disposedRate(row);
               return (
                 <tr
                   key={row.assigneeId ?? '__unassigned__'}
                   className={cn(
-                    'border-b border-desk-border/40 last:border-b-0 dark:border-border/40',
+                    'border-b last:border-b-0 dark:border-border/40',
                     i % 2 !== 0 && 'bg-muted/20',
                   )}
                 >
@@ -840,13 +827,7 @@ const MetricsAgentTable = ({
                     </td>
                   ))}
                   <td className='whitespace-nowrap px-4 py-2 text-right font-mono text-xs tabular-nums text-foreground'>
-                    {row.responded}
-                  </td>
-                  <td className='whitespace-nowrap px-4 py-2 text-right font-mono text-xs tabular-nums text-foreground'>
-                    {row.resolved}
-                  </td>
-                  <td className='whitespace-nowrap px-4 py-2 text-right font-mono text-xs tabular-nums text-foreground'>
-                    {row.reopened}
+                    {row.disposed}
                   </td>
                   <td className='whitespace-nowrap px-4 py-2 text-right'>
                     {rate === null ? (
@@ -898,6 +879,8 @@ const MetricsAgentTable = ({
 
 const MetricsTicketTable = ({
   tickets,
+  channelNameOf,
+  stageOrder,
   onDownload,
   onTicketClick,
   onAssigneeClick,
@@ -905,6 +888,9 @@ const MetricsTicketTable = ({
   trackMetadata,
 }: {
   tickets: DeskMetricsTicketRow[];
+  channelNameOf: (channelId: string) => string;
+  /** The desk board's stage names in board order: the order of the per-stage column groups. */
+  stageOrder: readonly string[];
   onDownload: () => void;
   onTicketClick: (ticket: DeskMetricsTicketRow) => void;
   onAssigneeClick: (assigneeId: string) => void;
@@ -917,6 +903,8 @@ const MetricsTicketTable = ({
   const pageRows = tickets.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
   const customFieldKeys = useMemo(() => customFieldColumns(tickets), [tickets]);
   const subIssueFieldNames = useMemo(() => subIssueFields(tickets), [tickets]);
+  // Over every ticket, not just this page, so the stage columns don't change between pages.
+  const moveStages = useMemo(() => movedIntoStages(tickets, stageOrder), [tickets, stageOrder]);
   const hide = (column: string): boolean => !canSee(`column:${column}`);
   const canSeeField = (field: string): boolean => !hide(`field:${field}`);
   // The merged Sub Issue column shows while any of its fields may be seen.
@@ -981,24 +969,21 @@ const MetricsTicketTable = ({
         <table
           className={cn(
             'w-full text-sm',
+            // Column 4 is Channel, which has no guest setting.
             hide('id') && '[&_td:nth-child(1)]:hidden [&_th:nth-child(1)]:hidden',
             hide('title') && '[&_td:nth-child(2)]:hidden [&_th:nth-child(2)]:hidden',
             hide('assignee') && '[&_td:nth-child(3)]:hidden [&_th:nth-child(3)]:hidden',
-            hide('priority') && '[&_td:nth-child(4)]:hidden [&_th:nth-child(4)]:hidden',
-            hide('stage') && '[&_td:nth-child(5)]:hidden [&_th:nth-child(5)]:hidden',
-            hide('frt') && '[&_td:nth-child(6)]:hidden [&_th:nth-child(6)]:hidden',
-            hide('rt') && '[&_td:nth-child(7)]:hidden [&_th:nth-child(7)]:hidden',
-            hide('csat') && '[&_td:nth-child(8)]:hidden [&_th:nth-child(8)]:hidden',
-            hide('tags') && '[&_td:nth-child(9)]:hidden [&_th:nth-child(9)]:hidden',
-            hide('createdAt') && '[&_td:nth-last-child(5)]:hidden [&_th:nth-last-child(5)]:hidden',
-            hide('resolvedAt') && '[&_td:nth-last-child(4)]:hidden [&_th:nth-last-child(4)]:hidden',
-            hide('resolvedBy') && '[&_td:nth-last-child(3)]:hidden [&_th:nth-last-child(3)]:hidden',
-            hide('stageMoves') && '[&_td:nth-last-child(2)]:hidden [&_th:nth-last-child(2)]:hidden',
-            hide('age') && '[&_td:nth-last-child(1)]:hidden [&_th:nth-last-child(1)]:hidden',
+            hide('priority') && '[&_td:nth-child(5)]:hidden [&_th:nth-child(5)]:hidden',
+            hide('stage') && '[&_td:nth-child(6)]:hidden [&_th:nth-child(6)]:hidden',
+            hide('frt') && '[&_td:nth-child(7)]:hidden [&_th:nth-child(7)]:hidden',
+            hide('rt') && '[&_td:nth-child(8)]:hidden [&_th:nth-child(8)]:hidden',
+            hide('csat') && '[&_td:nth-child(9)]:hidden [&_th:nth-child(9)]:hidden',
+            hide('tags') && '[&_td:nth-child(10)]:hidden [&_th:nth-child(10)]:hidden',
+            // Created Date onwards hide per cell: the stage column count varies.
           )}
         >
           <thead>
-            <tr className='border-b border-desk-border/60 text-left dark:border-border/60'>
+            <tr className='border-b text-left dark:border-border/60'>
               <th className='px-4 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground'>
                 ID
               </th>
@@ -1007,6 +992,9 @@ const MetricsTicketTable = ({
               </th>
               <th className='px-4 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground'>
                 Assignee
+              </th>
+              <th className='px-4 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground'>
+                Channel
               </th>
               <th className='px-4 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground'>
                 Priority
@@ -1026,6 +1014,12 @@ const MetricsTicketTable = ({
               <th className='px-4 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground'>
                 Tags
               </th>
+              <th
+                className='whitespace-nowrap px-4 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground'
+                title='Yes if other tickets were merged into this one. The merged tickets are archived, so they are not listed.'
+              >
+                Merged
+              </th>
               {customFieldKeys.map(key => (
                 <th
                   key={key}
@@ -1035,19 +1029,40 @@ const MetricsTicketTable = ({
                   {key}
                 </th>
               ))}
-              <th className='px-4 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground'>
-                Created At
+              <th
+                className='whitespace-nowrap px-4 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground'
+                hidden={hide('createdAt')}
+              >
+                Created Date
               </th>
-              <th className='px-4 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground'>
-                Resolved At
+              <th
+                className='whitespace-nowrap px-4 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground'
+                hidden={hide('createdAt')}
+              >
+                Created Timestamp
               </th>
-              <th className='whitespace-nowrap px-4 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground'>
-                Resolved By
-              </th>
-              <th className='whitespace-nowrap px-4 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground'>
-                Stage Movement
-              </th>
-              <th className='px-4 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground'>
+              {DISPOSED_HEADERS.map(header => (
+                <th
+                  key={`disposed:${header}`}
+                  className='whitespace-nowrap px-4 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground'
+                  hidden={hide('stageMoves')}
+                >
+                  {header}
+                </th>
+              ))}
+              {stageMoveHeaders(moveStages).map(header => (
+                <th
+                  key={header}
+                  className='whitespace-nowrap px-4 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground'
+                  hidden={hide('stageMoves')}
+                >
+                  {header}
+                </th>
+              ))}
+              <th
+                className='px-4 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground'
+                hidden={hide('age')}
+              >
                 Age
               </th>
             </tr>
@@ -1057,7 +1072,7 @@ const MetricsTicketTable = ({
               <tr
                 key={row.ticketId}
                 className={cn(
-                  'border-b border-desk-border/40 last:border-b-0 dark:border-border/40',
+                  'border-b last:border-b-0 dark:border-border/40',
                   i % 2 !== 0 && 'bg-muted/20',
                 )}
               >
@@ -1117,6 +1132,11 @@ const MetricsTicketTable = ({
                     <div className='max-w-[140px] truncate'>Unassigned</div>
                   )}
                 </td>
+                <td className='px-4 py-2 text-xs text-muted-foreground'>
+                  <div className='max-w-[180px] truncate' title={channelNameOf(row.channelId)}>
+                    {channelNameOf(row.channelId)}
+                  </div>
+                </td>
                 <td className='whitespace-nowrap px-4 py-2'>
                   <span
                     className={cn(
@@ -1158,6 +1178,9 @@ const MetricsTicketTable = ({
                     <span className='text-xs text-muted-foreground'>—</span>
                   )}
                 </td>
+                <td className='whitespace-nowrap px-4 py-2 text-xs text-muted-foreground'>
+                  {row.hasMergedTickets ? 'Yes' : 'No'}
+                </td>
                 {customFieldKeys.map(key => (
                   <td
                     key={key}
@@ -1169,33 +1192,42 @@ const MetricsTicketTable = ({
                     </div>
                   </td>
                 ))}
-                <td className='whitespace-nowrap px-4 py-2 font-mono text-xs text-muted-foreground'>
-                  {formatTicketTimestamp(row.createdAt)}
+                <td
+                  className='whitespace-nowrap px-4 py-2 font-mono text-xs text-muted-foreground'
+                  hidden={hide('createdAt')}
+                >
+                  {formatTicketDate(row.createdAt)}
                 </td>
-                <td className='whitespace-nowrap px-4 py-2 font-mono text-xs text-muted-foreground'>
-                  {row.resolvedAt !== null ? formatTicketTimestamp(row.resolvedAt) : '—'}
+                <td
+                  className='whitespace-nowrap px-4 py-2 font-mono text-xs text-muted-foreground'
+                  hidden={hide('createdAt')}
+                >
+                  {formatTicketTime(row.createdAt)}
                 </td>
-                <td className='px-4 py-2 text-xs text-muted-foreground'>
-                  <div className='max-w-[140px] truncate'>{row.resolvedByName ?? '—'}</div>
-                </td>
-                <td className='px-4 py-2 font-mono text-xs text-muted-foreground'>
-                  {row.stageMoves && row.stageMoves.length > 0 ? (
-                    <div
-                      className='flex flex-col gap-0.5 whitespace-nowrap'
-                      title={formatStageMoves(row.stageMoves)}
+                {disposedCells(row).map((value, c) => (
+                  <td
+                    key={`disposed:${c}`}
+                    className='whitespace-nowrap px-4 py-2 font-mono text-xs text-muted-foreground'
+                    hidden={hide('stageMoves')}
+                  >
+                    {value}
+                  </td>
+                ))}
+                {moveStages.flatMap(stage =>
+                  stageMoveCells(lastMoveInto(row.stageMoves, stage)).map((value, c) => (
+                    <td
+                      key={`${stage}-${c}`}
+                      className='whitespace-nowrap px-4 py-2 font-mono text-xs text-muted-foreground'
+                      hidden={hide('stageMoves')}
                     >
-                      {row.stageMoves.slice(0, MAX_STAGE_MOVES_SHOWN).map((move, i) => (
-                        <span key={`${i}:${move.at}`}>{formatStageMove(move)}</span>
-                      ))}
-                      {row.stageMoves.length > MAX_STAGE_MOVES_SHOWN && (
-                        <span>+{row.stageMoves.length - MAX_STAGE_MOVES_SHOWN} more</span>
-                      )}
-                    </div>
-                  ) : (
-                    '—'
-                  )}
-                </td>
-                <td className='whitespace-nowrap px-4 py-2 font-mono text-xs text-muted-foreground'>
+                      {value}
+                    </td>
+                  )),
+                )}
+                <td
+                  className='whitespace-nowrap px-4 py-2 font-mono text-xs text-muted-foreground'
+                  hidden={hide('age')}
+                >
                   {ageInDays(row.createdAt)}d
                 </td>
               </tr>
@@ -1355,7 +1387,7 @@ const AgentAverageTable = ({
       <div className='max-h-[320px] overflow-y-auto'>
         <table className='w-full text-sm'>
           <thead className='sticky top-0 z-10 bg-background'>
-            <tr className='border-b border-desk-border/60 text-left dark:border-border/60'>
+            <tr className='border-b text-left dark:border-border/60'>
               <th className='px-4 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground'>
                 Agent
               </th>
@@ -1375,7 +1407,7 @@ const AgentAverageTable = ({
               <tr
                 key={row.id}
                 className={cn(
-                  'border-b border-desk-border/40 last:border-b-0 dark:border-border/40',
+                  'border-b last:border-b-0 dark:border-border/40',
                   i % 2 !== 0 && 'bg-muted/20',
                 )}
               >
@@ -1494,8 +1526,7 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
   // Prevents mutually-exclusive tags (e.g. sentiment) from disappearing when
   // selecting one tag filters the cohort and the API stops returning the others.
   const [stableTagsInCategory, setStableTagsInCategory] = useState<string[]>([]);
-  // Disabled (LLM)
-  // const [availableAiCategories, setAvailableAiCategories] = useState<string[]>([]);
+  const [availableAiCategories, setAvailableAiCategories] = useState<string[]>([]);
 
   useEffect(() => {
     setCustomFieldPopoverOpen(false);
@@ -1503,26 +1534,25 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
     if (!isMultiDesk && activeTab === 'desks') setActiveTab('overview');
   }, [activeTab, isMultiDesk, setActiveTab]);
 
-  // Disabled (LLM)
-  // useEffect(() => {
-  //   if (!open || !channelId || isMultiDesk) {
-  //     setAvailableAiCategories([]);
-  //     return;
-  //   }
-  //   let cancelled = false;
-  //   setAvailableAiCategories([]);
-  //   classificationApi
-  //     .getAiCategories(channelId)
-  //     .then(categories => {
-  //       if (!cancelled) setAvailableAiCategories(categories);
-  //     })
-  //     .catch(() => {
-  //       if (!cancelled) setAvailableAiCategories([]);
-  //     });
-  //   return (): void => {
-  //     cancelled = true;
-  //   };
-  // }, [open, channelId, isMultiDesk]);
+  useEffect(() => {
+    if (!open || !channelId || isMultiDesk) {
+      setAvailableAiCategories([]);
+      return;
+    }
+    let cancelled = false;
+    setAvailableAiCategories([]);
+    classificationApi
+      .getAiCategories(channelId)
+      .then(categories => {
+        if (!cancelled) setAvailableAiCategories(categories);
+      })
+      .catch(() => {
+        if (!cancelled) setAvailableAiCategories([]);
+      });
+    return (): void => {
+      cancelled = true;
+    };
+  }, [open, channelId, isMultiDesk]);
 
   const customFieldDefinitionByName = useMemo(() => {
     const definitions = new Map<string, ResolvedDisplayFormField>();
@@ -1676,6 +1706,12 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
     for (const desk of availableDesks) map.set(desk.id, desk.name);
     return map;
   }, [channelId, channelName, availableDesks]);
+  const channelNameOf = useCallback(
+    (id: string): string => deskNameById.get(id) ?? id,
+    [deskNameById],
+  );
+  // Board order (availableStages is sorted by sequenceNumber), for the per-stage column groups.
+  const stageOrder = useMemo(() => availableStages.map(stage => stage.name), [availableStages]);
 
   // Stage and custom fields differ per board; desk needs several desks; tag:* follows chart:tags.
   // resolutionTrend lives outside this dropdown, as its own fixed card below the ticket table.
@@ -1930,9 +1966,9 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
 
   const handleDownload = useCallback(() => {
     if (!data?.tickets) return;
-    const filename = downloadCsv(data.tickets);
+    const filename = downloadCsv(data.tickets, channelNameOf, stageOrder);
     showDownloadCompleteToast(filename);
-  }, [data?.tickets]);
+  }, [data?.tickets, channelNameOf, stageOrder]);
 
   const agents = useMemo(() => data?.agents ?? [], [data?.agents]);
 
@@ -2019,15 +2055,15 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
       title='Desk Metrics'
       className={cn(
         'left-auto right-0 top-0 bottom-0 h-screen w-[85vw] max-h-none max-w-none translate-x-0 translate-y-0 rounded-l-[16px] rounded-r-none bg-transparent shadow-none',
-        'data-[state=open]:!zoom-in-100 data-[state=open]:!slide-in-from-top-[0%] data-[state=open]:!slide-in-from-right-full',
-        'data-[state=closed]:!zoom-out-100 data-[state=closed]:!slide-out-to-top-[0%] data-[state=closed]:!slide-out-to-right-full',
+        'data-[state=open]:zoom-in-100! data-[state=open]:slide-in-from-top-[0%]! data-[state=open]:slide-in-from-right-full!',
+        'data-[state=closed]:zoom-out-100! data-[state=closed]:slide-out-to-top-[0%]! data-[state=closed]:slide-out-to-right-full!',
       )}
     >
       <div className='relative h-full w-full'>
         <button
           type='button'
           onClick={onClose}
-          className='absolute right-6 top-4 z-20 flex h-8 w-8 items-center justify-center rounded-[10px] border border-desk-border bg-background text-muted-foreground shadow-sm transition-colors hover:bg-accent hover:text-foreground dark:border-border'
+          className='absolute right-6 top-4 z-20 flex h-8 w-8 items-center justify-center rounded-[10px] border border-desk-border bg-background text-muted-foreground shadow-xs transition-colors hover:bg-accent hover:text-foreground dark:border-border'
           aria-label='Close desk metrics'
           data-track-category='DeskMetrics'
           data-track-name='CloseButton'
@@ -2077,7 +2113,7 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
                     className={cn(
                       'flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-colors',
                       activeTab === id
-                        ? 'bg-background text-foreground shadow-sm'
+                        ? 'bg-background text-foreground shadow-xs'
                         : 'text-muted-foreground hover:text-foreground',
                     )}
                   >
@@ -2141,7 +2177,7 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
                           onChange={e => setDeskSearch(e.target.value)}
                           onKeyDown={e => e.stopPropagation()}
                           placeholder='Search desks…'
-                          className='w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground'
+                          className='w-full bg-transparent text-sm outline-hidden placeholder:text-muted-foreground'
                           data-track-category='DeskMetrics'
                           data-track-name='SearchDesks'
                         />
@@ -2291,7 +2327,7 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
                       <button
                         type='button'
                         className={cn(
-                          'flex h-[32px] items-center gap-1.5 rounded-[10px] border border-border bg-background px-3 text-sm text-foreground shadow-sm hover:bg-muted',
+                          'flex h-[32px] items-center gap-1.5 rounded-[10px] border border-border bg-background px-3 text-sm text-foreground shadow-xs hover:bg-muted',
                           !canSee('moreFilters') && 'hidden',
                         )}
                         data-track-category='DeskMetrics'
@@ -2315,7 +2351,7 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
                           onChange={e => setFilterSearch(e.target.value)}
                           onKeyDown={e => e.stopPropagation()}
                           placeholder='Search filters…'
-                          className='w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground'
+                          className='w-full bg-transparent text-sm outline-hidden placeholder:text-muted-foreground'
                           data-track-category='DeskMetrics'
                           data-track-name='SearchFilters'
                         />
@@ -2362,7 +2398,7 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
                                 align='start'
                                 sideOffset={4}
                                 collisionPadding={12}
-                                className='z-[70] outline-none'
+                                className='z-70 outline-hidden'
                                 data-custom-field-submenu='true'
                                 onOpenAutoFocus={event => event.preventDefault()}
                               >
@@ -2411,7 +2447,7 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
                                 align='start'
                                 sideOffset={4}
                                 collisionPadding={12}
-                                className='z-[70] outline-none'
+                                className='z-70 outline-hidden'
                                 data-custom-field-submenu='true'
                                 onOpenAutoFocus={event => event.preventDefault()}
                               >
@@ -2461,7 +2497,7 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
                                 align='start'
                                 sideOffset={4}
                                 collisionPadding={12}
-                                className='z-[70] outline-none'
+                                className='z-70 outline-hidden'
                                 data-custom-field-submenu='true'
                                 onOpenAutoFocus={event => event.preventDefault()}
                               >
@@ -2554,7 +2590,7 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
                                   align='start'
                                   sideOffset={4}
                                   collisionPadding={12}
-                                  className='z-[70] outline-none'
+                                  className='z-70 outline-hidden'
                                   data-custom-field-submenu='true'
                                   onOpenAutoFocus={event => event.preventDefault()}
                                 >
@@ -2608,7 +2644,7 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
                                   align='start'
                                   sideOffset={4}
                                   collisionPadding={12}
-                                  className='z-[70] outline-none'
+                                  className='z-70 outline-hidden'
                                   data-custom-field-submenu='true'
                                   onOpenAutoFocus={event => event.preventDefault()}
                                 >
@@ -2621,8 +2657,6 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
                               </PopoverPrimitive.Portal>
                             </PopoverPrimitive.Root>
                           )}
-                        {/* Disabled (LLM) */}
-                        {/*
                         {!isMultiDesk &&
                           (!filterSearch || 'ai category'.includes(filterSearch.toLowerCase())) && (
                             <PopoverPrimitive.Root
@@ -2661,7 +2695,7 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
                                   align='start'
                                   sideOffset={4}
                                   collisionPadding={12}
-                                  className='z-[70] outline-none'
+                                  className='z-70 outline-hidden'
                                   data-custom-field-submenu='true'
                                   onOpenAutoFocus={event => event.preventDefault()}
                                 >
@@ -2679,7 +2713,6 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
                               </PopoverPrimitive.Portal>
                             </PopoverPrimitive.Root>
                           )}
-                        */}
                         {!isMultiDesk &&
                           availableCustomFields
                             .filter(
@@ -2736,7 +2769,7 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
                                       align='start'
                                       sideOffset={4}
                                       collisionPadding={12}
-                                      className='z-[70] outline-none'
+                                      className='z-70 outline-hidden'
                                       data-custom-field-submenu='true'
                                       onOpenAutoFocus={event => event.preventDefault()}
                                     >
@@ -2774,7 +2807,7 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
                         setSelectedAiCategories([]);
                         clearAllCustomFieldFilters();
                       }}
-                      className='flex h-[32px] items-center gap-1.5 rounded-[10px] border border-border bg-background px-3 text-sm text-foreground shadow-sm hover:bg-muted'
+                      className='flex h-[32px] items-center gap-1.5 rounded-[10px] border border-border bg-background px-3 text-sm text-foreground shadow-xs hover:bg-muted'
                       data-track-category='DeskMetrics'
                       data-track-name='ClearDeskMetricsFilters'
                     >
@@ -2877,7 +2910,7 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
                 <button
                   type='button'
                   onClick={() => void refetch()}
-                  className='mt-2 rounded-[10px] border border-desk-accent bg-desk-accent px-3 py-1.5 text-sm font-medium text-white shadow-sm hover:opacity-90'
+                  className='mt-2 rounded-[10px] border border-desk-accent bg-desk-accent px-3 py-1.5 text-sm font-medium text-white shadow-xs hover:opacity-90'
                   data-track-category='DeskMetrics'
                   data-track-name='Retry'
                 >
@@ -3103,7 +3136,7 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
                       {data.counts.stageCounts.map(s => (
                         <div
                           key={s.stageName}
-                          className='flex items-center gap-2 rounded-[8px] border border-desk-border/60 bg-muted/30 px-3 py-1.5 dark:border-border/60'
+                          className='flex items-center gap-2 rounded-[8px] border bg-muted/30 px-3 py-1.5 dark:border-border/60'
                         >
                           <span className='text-xs text-muted-foreground'>{s.stageName}</span>
                           <span className='font-mono text-sm font-semibold tabular-nums text-foreground'>
@@ -3360,6 +3393,8 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
                     {data.tickets.length > 0 && canSee('ticketTable') && (
                       <MetricsTicketTable
                         tickets={data.tickets}
+                        channelNameOf={channelNameOf}
+                        stageOrder={stageOrder}
                         onDownload={handleDownload}
                         onTicketClick={onTicketClick}
                         onAssigneeClick={handleAssigneeClick}
@@ -3378,7 +3413,7 @@ export const DeskMetricsDashboard: React.FC<DeskMetricsDashboardProps> = ({
       {/* Expanded chart overlay */}
       {expandedChart !== null && (
         <div
-          className='fixed inset-0 z-[9999] flex items-center justify-center bg-black/60'
+          className='fixed inset-0 z-9999 flex items-center justify-center bg-black/60'
           role='button'
           tabIndex={-1}
           aria-label='Close expanded chart'

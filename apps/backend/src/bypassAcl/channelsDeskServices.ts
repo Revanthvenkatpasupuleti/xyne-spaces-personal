@@ -3,8 +3,8 @@
  * ticket is created in a service scope bound to the thread's workspace.
  */
 import { randomUUID } from 'node:crypto';
-import type { Ticket } from '@prisma/client';
-import { BaseTicketType, ChannelType, EmailType, MessageType } from '@xyne/shared';
+import { BaseTicketType, EmailType, MessageType } from '@xyne/shared';
+import { type UnreadableString } from '@xyne/spec';
 import { syncConversationTicketMdFromPrismaTicket } from '@/utils/ticketMd';
 import { db } from '@/database/client';
 import { EmailRepository } from '@/database/repositories/emailRepository';
@@ -12,6 +12,7 @@ import { createChannelsDeskTicket } from '@/channelsDesk/desk';
 import { copyChannelFieldsToTicket } from '@/services/channelFieldService';
 import { generateTicketId } from './transactions/ticketIdService';
 import { asService, transaction } from './base';
+import type { DbTicket } from '@/database/db';
 
 const CHANNELS_DESK_TABLES = [
   'Conversation',
@@ -37,7 +38,7 @@ const CHANNELS_DESK_TABLES = [
 export function channelsDeskTicketForConversation(
   workspaceId: string,
   conversationId: string
-): Promise<Ticket | null> {
+): Promise<DbTicket | null> {
   return asService(
     [...CHANNELS_DESK_TABLES],
     "Channels desk ticket: desk automation on a new thread, not the author's action",
@@ -63,13 +64,14 @@ export async function insertChannelsDeskTicket(args: {
   boardId: string;
   stageName: string;
   title: string;
-  description: string;
+  /** Sealed (the merchant's message); stored on the ticket only. */
+  description: UnreadableString;
   createdBy: string;
   senderEmail: string;
   createdAt: Date;
   priority: string;
   userGroupId: string | null;
-}): Promise<Ticket | null> {
+}): Promise<DbTicket | null> {
   return transaction(
     ['Conversation', 'Message', 'Ticket', 'ChannelUserStatus', 'Project', 'Email', 'Channel', 'FormContextMapping', 'FormFields', 'FormEntityValues', 'GlobalField'],
     'Channels desk ticket: stub thread and ticket must commit together',
@@ -128,7 +130,8 @@ export async function insertChannelsDeskTicket(args: {
         {
           type: EmailType.DEFAULT,
           subject: args.title,
-          body: args.description,
+          // Email.body is not a sealed column, so the sealed description stays off it.
+          body: '',
           to: [],
           from: args.senderEmail,
           conversationId: stub.conversationId,
@@ -156,68 +159,70 @@ export async function insertChannelsDeskTicket(args: {
   );
 }
 
-export interface ChannelsDeskThreadTicket {
-  conversationId: string;
-  ticketId: string;
-  xyneId: string;
-  title: string;
-  statusV2: string;
-  stageName: string;
-  priority: string;
-  assignee: { id: string; name: string } | null;
-  createdAt: Date;
-  updatedAt: Date;
-}
+// DISABLED: route removed (/api/sdk); kept for reference. Re-enable by uncommenting.
+// export interface ChannelsDeskThreadTicket {
+//   conversationId: string;
+//   ticketId: string;
+//   xyneId: string;
+//   title: string;
+//   statusV2: string;
+//   stageName: string;
+//   priority: string;
+//   assignee: { id: string; name: string } | null;
+//   createdAt: Date;
+//   updatedAt: Date;
+// }
 
-/**
- * The tickets Channels desks opened for these threads, for someone already allowed to open the threads
- * (`channelsDeskTicketsForThreads` checks that). The desk is outside their access, so only these fields leave
- * it: never the desk's own thread or its notes.
- */
-export function readChannelsDeskTicketsForThreads(workspaceId: string, conversationIds: string[]): Promise<ChannelsDeskThreadTicket[]> {
-  return asService(
-    ['Email', 'Channel', 'Ticket', 'User'],
-    "Channels desk ticket status for its thread's own members",
-    'channels-desk',
-    workspaceId,
-    async () => {
-      const links = await db.email.findMany({
-        where: { externalThreadId: { in: conversationIds }, channel: { type: ChannelType.CHANNELS } },
-        select: { externalThreadId: true, conversationId: true },
-      });
-      const threadOf = new Map(links.map((link) => [link.conversationId, link.externalThreadId]));
-      const tickets = await db.ticket.findMany({
-        where: { conversationId: { in: [...threadOf.keys()] }, isArchived: false },
-        select: {
-          id: true,
-          xyneId: true,
-          title: true,
-          statusV2: true,
-          stageName: true,
-          priority: true,
-          assignedTo: true,
-          createdAt: true,
-          updatedAt: true,
-          conversationId: true,
-        },
-      });
-      const assignees = await db.user.findMany({
-        where: { id: { in: tickets.flatMap((ticket) => ticket.assignedTo ?? []) } },
-        select: { id: true, name: true, displayName: true },
-      });
-      const nameOf = new Map(assignees.map((user) => [user.id, user.displayName || user.name]));
-      return tickets.map((ticket) => ({
-        conversationId: threadOf.get(ticket.conversationId)!,
-        ticketId: ticket.id,
-        xyneId: ticket.xyneId,
-        title: ticket.title,
-        statusV2: ticket.statusV2,
-        stageName: ticket.stageName,
-        priority: ticket.priority,
-        assignee: ticket.assignedTo ? { id: ticket.assignedTo, name: nameOf.get(ticket.assignedTo) ?? '' } : null,
-        createdAt: ticket.createdAt,
-        updatedAt: ticket.updatedAt,
-      }));
-    }
-  );
-}
+// DISABLED: route removed (/api/sdk); kept for reference. Re-enable by uncommenting.
+// /**
+//  * The tickets Channels desks opened for these threads, for someone already allowed to open the threads
+//  * (`channelsDeskTicketsForThreads` checks that). The desk is outside their access, so only these fields leave
+//  * it: never the desk's own thread or its notes.
+//  */
+// export function readChannelsDeskTicketsForThreads(workspaceId: string, conversationIds: string[]): Promise<ChannelsDeskThreadTicket[]> {
+//   return asService(
+//     ['Email', 'Channel', 'Ticket', 'User'],
+//     "Channels desk ticket status for its thread's own members",
+//     'channels-desk',
+//     workspaceId,
+//     async () => {
+//       const links = await db.email.findMany({
+//         where: { externalThreadId: { in: conversationIds }, channel: { type: ChannelType.CHANNELS } },
+//         select: { externalThreadId: true, conversationId: true },
+//       });
+//       const threadOf = new Map(links.map((link) => [link.conversationId, link.externalThreadId]));
+//       const tickets = await db.ticket.findMany({
+//         where: { conversationId: { in: [...threadOf.keys()] }, isArchived: false },
+//         select: {
+//           id: true,
+//           xyneId: true,
+//           title: true,
+//           statusV2: true,
+//           stageName: true,
+//           priority: true,
+//           assignedTo: true,
+//           createdAt: true,
+//           updatedAt: true,
+//           conversationId: true,
+//         },
+//       });
+//       const assignees = await db.user.findMany({
+//         where: { id: { in: tickets.flatMap((ticket) => ticket.assignedTo ?? []) } },
+//         select: { id: true, name: true, displayName: true },
+//       });
+//       const nameOf = new Map(assignees.map((user) => [user.id, user.displayName || user.name]));
+//       return tickets.map((ticket) => ({
+//         conversationId: threadOf.get(ticket.conversationId)!,
+//         ticketId: ticket.id,
+//         xyneId: ticket.xyneId,
+//         title: ticket.title,
+//         statusV2: ticket.statusV2,
+//         stageName: ticket.stageName,
+//         priority: ticket.priority,
+//         assignee: ticket.assignedTo ? { id: ticket.assignedTo, name: nameOf.get(ticket.assignedTo) ?? '' } : null,
+//         createdAt: ticket.createdAt,
+//         updatedAt: ticket.updatedAt,
+//       }));
+//     }
+//   );
+// }

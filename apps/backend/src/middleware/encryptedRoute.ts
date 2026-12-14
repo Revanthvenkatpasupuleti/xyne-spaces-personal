@@ -1,18 +1,19 @@
 import { Request, Response, NextFunction } from 'express';
 import { AppError } from '@/middleware/errorHandler';
 import { getCryptoOperations } from '@/services/otel/cryptoMetrics';
+import { fieldsWithFacts, recordApiFactsDerived, recordApiFactsError } from '@/services/otel/apiMetrics';
 import { logger } from '@/utils/logger';
 import {
   derivedFactsSchema,
   derivedNames,
+  makeUnreadable,
   sourceFieldNames,
-} from '@xyne/shared';
-import type { RequestContract } from '@xyne/shared';
+} from '@xyne/spec';
+import type { RequestContract } from '@xyne/spec';
 import { config } from '@/config/env';
 import {
   getEncryptionProvider,
   isDekPassthrough,
-  manifestEnvironmentForRequest,
   runWithDekPassthrough,
 } from '@/services/encryption';
 import type { TransitCaller } from '@/services/encryption';
@@ -26,7 +27,10 @@ import { decryptRequestBody, hasTransitCaller, sanitizeForLog, transitCaller } f
  * 2. transformRequest: transit ciphertext (CEK) in the body becomes workspace-DEK ciphertext
  *    (encryption service /internal/transit/transform-request); the handler never sees
  *    plaintext of a MASTER_DEK field.
- * 3. transformResponse: the JSON response's storage ciphertext becomes transit ciphertext
+ * 3. makeBodyUnreadable: the contract's `unreadableString()` fields are wrapped in
+ *    `UnreadableString`, whatever they hold by now (ciphertext or plaintext), so the handler
+ *    reads them only through reveal().
+ * 4. transformResponse: the JSON response's storage ciphertext becomes transit ciphertext
  *    for the caller (encryption service /internal/transit/transform-response).
  *
  * The manifest is the encryption service's alone: it picks the rule for the request and
@@ -36,7 +40,33 @@ import { decryptRequestBody, hasTransitCaller, sanitizeForLog, transitCaller } f
  *   router.post(path, uploadMultiple, ...encryptedRoute(contract, { resolveWorkspaceId }), handler)
  */
 export function encryptedRoute(contract: RequestContract, options: Omit<EncryptedRouteOptions, 'contract'>) {
-  return [enterDekPassthrough, transformRequest({ contract, ...options }), transformResponse];
+  // A route whose callers come through the ingress transit proxy has no encryption step where
+  // that proxy is not deployed: its callers send plaintext, as before the proxy existed.
+  if (options.transitProxyIngress && !config.internal.transitProxyEnabled) {
+    return [];
+  }
+  return [
+    enterDekPassthrough,
+    transformRequest({ contract, ...options }),
+    ...(options.afterTransform ? [options.afterTransform] : []),
+    makeBodyUnreadable(contract),
+    ...(options.transformAnswer === false ? [] : [transformResponse]),
+  ];
+}
+
+/**
+ * The answer half of encryptedRoute alone, for a route with no client-encrypted request field
+ * whose answer carries stored content: the request runs with DEK passthrough (rows keep their
+ * workspace-DEK ciphertext), and the JSON answer is re-encrypted for the caller's transit key
+ * (transform-response: stored ciphertext, and plaintext fields the encryption service's config
+ * names). The caller must be one transformResponse serves (a session with a transit key, or the
+ * ingress transit proxy).
+ *
+ * `transformAnswer: false` leaves the re-encryption out (the passthrough alone): the typed
+ * framework re-encrypts every answer itself as it sends it (framework/answerEncryption.ts).
+ */
+export function encryptedAnswer(options: { transformAnswer?: boolean } = {}) {
+  return options.transformAnswer === false ? [enterDekPassthrough] : [enterDekPassthrough, transformResponse];
 }
 
 export type EncryptedRouteOptions = {
@@ -44,17 +74,49 @@ export type EncryptedRouteOptions = {
   contract: RequestContract;
   /** Workspace whose DEK the encrypted fields are stored under: the one the row belongs to. */
   resolveWorkspaceId: (req: Request) => Promise<string>;
+  /**
+   * The route's callers are bots behind the ingress transit proxy (Xyne Apps). The encryption
+   * step runs only where that proxy is deployed (TRANSIT_PROXY_ENABLED); off, the route
+   * takes plaintext. requireTransitProxyIngress (on /api/apps) refuses callers that do not
+   * match the setting.
+   */
+  transitProxyIngress?: boolean;
+  /**
+   * Runs right after the body is transformed and before its unreadable fields are wrapped:
+   * where the typed framework checks the fields' form and derives facts of plaintext ones.
+   */
+  afterTransform?: (req: Request, res: Response, next: NextFunction) => void;
+  /**
+   * Whether step 4 (transformResponse) is added. The typed framework passes false: it re-encrypts
+   * every answer itself as it sends it (framework/answerEncryption.ts), so this would do it twice.
+   */
+  transformAnswer?: boolean;
+  /**
+   * The address the encryption service's rules name this route by, when it is served at another
+   * one too (a Claw user call names its Claw app route). Default: the request's own.
+   */
+  ruleAddress?: (req: Request) => string;
 };
 
 /** Entity type of the keys the Prisma encryption extension writes rows under. */
 const WORKSPACE_ENTITY_TYPE = 'WORKSPACE';
 
 function enterDekPassthrough(req: Request, _res: Response, next: NextFunction): void {
-  if (config.enc.enableDbEncryption && config.enc.apiClientEncryptionEnabled && req.user?.sid) {
+  if (config.enc.enableDbEncryption && config.enc.apiClientEncryptionEnabled && (req.user?.sid || req.proxyClient)) {
     runWithDekPassthrough(() => next());
     return;
   }
   next();
+}
+
+/** Last step before the handler, on every path through transformRequest (encryption on or off). */
+function makeBodyUnreadable(contract: RequestContract) {
+  return function makeBodyUnreadableMiddleware(req: Request, _res: Response, next: NextFunction): void {
+    if (contract.unreadableFields.length > 0 && req.body && typeof req.body === 'object') {
+      req.body = makeUnreadable(contract, req.body);
+    }
+    next();
+  };
 }
 
 /**
@@ -93,8 +155,7 @@ function transformRequest(options: EncryptedRouteOptions) {
     if (!config.enc.enableDbEncryption) {
       return decryptRequestBody(req, next);
     }
-    // The response comes back from the DEK as transit ciphertext for the caller, so the
-    // caller's transit public key must be known before the handler writes anything.
+    // The response goes back as transit ciphertext, so the caller's key must be known first.
     const caller = transitCaller(req);
     if (!hasTransitCaller(caller)) {
       getCryptoOperations().add(1, {
@@ -135,8 +196,7 @@ async function transformRequestBody(
       body: req.body,
       ...caller,
       method: req.method,
-      path: req.originalUrl,
-      environment: manifestEnvironmentForRequest(req),
+      path: options.ruleAddress ? options.ruleAddress(req) : req.originalUrl,
       ...contract,
       entityId: await options.resolveWorkspaceId(req),
       entityType: WORKSPACE_ENTITY_TYPE,
@@ -153,6 +213,7 @@ async function transformRequestBody(
           path: sanitizeForLog(req.path),
           issues: parsedDerived.error.issues,
         });
+        recordApiFactsError({ side: 'body', source: 'enc-rust' });
         getCryptoOperations().add(1, {
           operation: 'transform_request_body',
           status: 'error',
@@ -167,6 +228,7 @@ async function transformRequestBody(
       }
       req.derived = parsedDerived.data;
     }
+    recordApiFactsDerived({ side: 'body', source: 'enc-rust', columns: fieldsWithFacts(req.derived) });
 
     logger.info('[encryptedRoute] request body transformed', {
       method: sanitizeForLog(req.method),
@@ -180,6 +242,7 @@ async function transformRequestBody(
     // contract drift): it carries a `code`, and goes to the client as the service sent it.
     const { status, body } = error as { status?: unknown; body?: unknown };
     const code = (body as { code?: unknown } | undefined)?.code;
+    recordApiFactsError({ side: 'body', source: 'enc-rust' });
     if (typeof status === 'number' && typeof code === 'string') {
       getCryptoOperations().add(1, {
         operation: 'transform_request_body',
@@ -214,7 +277,7 @@ async function transformRequestBody(
  */
 function transformResponse(req: Request, res: Response, next: NextFunction): void {
   const caller = transitCaller(req);
-  if (!isDekPassthrough() || !req.user?.sid || !hasTransitCaller(caller)) {
+  if (!isDekPassthrough() || !(req.user?.sid || req.proxyClient) || !hasTransitCaller(caller)) {
     return next();
   }
 

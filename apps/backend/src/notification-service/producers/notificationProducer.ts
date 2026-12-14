@@ -4,6 +4,7 @@ import { notificationWorker } from '../consumers/notificationWorker';
 import { notificationRedisService } from '../config/redis';
 import { redisService } from '@/services/redisService';
 import { logger } from '@/utils/logger';
+import { currentWorkspaceId } from '@/database/tenant/context';
 import { repositories } from '@/database/repositories';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -108,12 +109,16 @@ export class NotificationProducer {
   async acknowledgeNotification(eventId: string, userId: string): Promise<boolean> {
     try {
       const notificationId = eventId;
-      
-      await repositories.notifications.updateStatus(
+      const updated = await repositories.notifications.updateStatusForUser(
         notificationId,
+        userId,
         NotificationStatus.DELIVERED
       );
-      
+      if (updated === 0) {
+        this.logger.warn('Acknowledgement for a notification the user does not own', { notificationId, userId });
+        return false;
+      }
+
       this.logger.info('Notification acknowledged', { notificationId, userId });
       return true;
     } catch (error) {
@@ -128,15 +133,17 @@ export class NotificationProducer {
     payload: MobilePushPayload
   ): Promise<void> {
     try {
+      // The job carries its workspace when a context has one, so delivery reads the recipient
+      // inside that workspace instead of across all of them.
+      const workspaceId = currentWorkspaceId();
       const jobData: MobilePushJobData = {
         channel: DeliveryChannel.MOBILE_PUSH,
         userId,
         sessionId: session.id,
-        token: session.token,
-        voipToken: session.voipToken,
         platform: session.platform,
         appVersion: session.appVersion,
         payload,
+        ...(workspaceId ? { workspaceId } : {}),
       };
 
       if (payload.type === 'INCOMING_CALL') {

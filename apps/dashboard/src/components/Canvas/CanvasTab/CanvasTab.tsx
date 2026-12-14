@@ -51,6 +51,7 @@ import { queries } from '../../../zero/queries';
 import { ReadonlyJSONObject } from '@rocicorp/zero';
 import { PresentToolbar } from 'blocknote-layout-extensions';
 import { mutators } from '../../../zero/mutators';
+import { surfaceMutationError } from '../../../utils/zeroMutationToast';
 import { useCachedQuery } from '../../../hooks/useCachedQuery';
 import { useChannel } from '../../../hooks/useChannels';
 import { useIsDmReadOnly } from '../../../hooks/useIsDmReadOnly';
@@ -301,6 +302,11 @@ const CanvasTab: React.FC<CanvasTabProps> = ({ channelId, getCanvasRoute }): Rea
   }, [canvas, canEdit, previewVersion]);
 
   const isCanvasOwner = canvas?.createdBy === user?.id || effectiveAccessLevel === CanvasRole.OWNER;
+  const openCommentShareModal = (commentCanvasId: string): void => {
+    if (canvasRef.current?.id === commentCanvasId) setShowShareModal(true);
+  };
+  const onCommentShare =
+    isCanvasOwner || effectiveAccessLevel === CanvasRole.EDITOR ? openCommentShareModal : undefined;
   const isChannelArchived = !!channel?.isArchived;
   const canvasIsRecording = canvas ? isRecordingCanvas(canvas) : false;
   const canvasCallId = canvas ? getCanvasCallId(canvas) : null;
@@ -868,7 +874,7 @@ const CanvasTab: React.FC<CanvasTabProps> = ({ channelId, getCanvasRoute }): Rea
             <h3 className='text-lg font-semibold text-foreground' data-testid='canvas-list-header'>
               Channel Canvases
             </h3>
-            <div className='flex h-9 max-w-full items-center gap-0.5 overflow-x-auto rounded-lg border border-border bg-background p-0.5 shadow-sm'>
+            <div className='flex h-9 max-w-full items-center gap-0.5 overflow-x-auto rounded-lg border border-border bg-background p-0.5 shadow-xs'>
               <Tooltip
                 content={showStarredOnly ? 'Show all items' : 'Show starred only'}
                 className='px-2 py-1 text-[10px]'
@@ -1017,16 +1023,10 @@ const CanvasTab: React.FC<CanvasTabProps> = ({ channelId, getCanvasRoute }): Rea
               onSelect={handleSelectCanvas}
               currentUserId={user?.id}
               onDelete={id => {
-                const deleteCanvas = (): void => {
-                  try {
-                    z.mutate(mutators.canvas.delete({ id }));
-                  } catch {
-                    toast.error('Error', {
-                      description: 'Failed to delete canvas',
-                    });
-                  }
-                };
-                void deleteCanvas();
+                void surfaceMutationError(
+                  z.mutate(mutators.canvas.delete({ id })),
+                  'Failed to delete canvas. Please try again.',
+                );
               }}
               activeFilter={activeFilter}
               onFilterChange={setActiveFilter}
@@ -1070,7 +1070,10 @@ const CanvasTab: React.FC<CanvasTabProps> = ({ channelId, getCanvasRoute }): Rea
             </div>
 
             <div className='space-y-2'>
-              <label htmlFor='channel-folder-name' className='text-sm font-medium text-foreground'>
+              <label
+                htmlFor='channel-folder-name'
+                className='block text-sm font-medium text-foreground'
+              >
                 Folder name
               </label>
               <Input
@@ -1410,6 +1413,7 @@ const CanvasTab: React.FC<CanvasTabProps> = ({ channelId, getCanvasRoute }): Rea
                 placeholder='Start writing your canvas...'
                 onFileUpload={handleFileUpload}
                 onChange={handleCollaborativeContentChange}
+                onShareCanvas={onCommentShare}
                 onOpenCommentCountChange={setOpenCommentCount}
                 autoFocus
                 header={canvasTitleHeader}
@@ -1421,6 +1425,7 @@ const CanvasTab: React.FC<CanvasTabProps> = ({ channelId, getCanvasRoute }): Rea
                 content={displayedContent}
                 onChange={handleContentChange}
                 onSave={handleSave}
+                onShareCanvas={onCommentShare}
                 onFileUpload={handleFileUpload}
                 editable={canEdit}
                 placeholder='Start writing your canvas...'

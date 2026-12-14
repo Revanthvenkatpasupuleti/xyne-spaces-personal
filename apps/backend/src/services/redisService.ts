@@ -80,6 +80,8 @@ export interface SdlcResourceChangedEvent {
   kind: string;
 }
 
+export type AgentDispatchRole = 'transcription' | 'voice-agent';
+
 class RedisService {
   private redis: Redis | null = null;
   private publisher: Redis | null = null;
@@ -278,20 +280,36 @@ class RedisService {
   }
 
   // 24h so the post-call webhook still finds it after long calls.
-  async setOzonetelCallTicket(workspaceId: string, callId: string, ticketId: string): Promise<void> {
+  async setCallTicketLink(connectionId: string, callId: string, ticketId: string): Promise<void> {
     if (!this.redis) throw new Error('Redis not initialized');
-    await this.redis.set(`ozonetel:call-ticket:${workspaceId}:${callId}`, ticketId, 'EX', 86400);
+    await this.redis.set(`call-ticket:${connectionId}:${callId}`, ticketId, 'EX', 86400);
   }
 
+  async getCallTicketLink(connectionId: string, callId: string): Promise<string | null> {
+    if (!this.redis) throw new Error('Redis not initialized');
+    return this.redis.get(`call-ticket:${connectionId}:${callId}`);
+  }
+
+  // Pre-connections key, read only as a fallback; remove once links set before the change have expired.
   async getOzonetelCallTicket(workspaceId: string, callId: string): Promise<string | null> {
     if (!this.redis) throw new Error('Redis not initialized');
     return this.redis.get(`ozonetel:call-ticket:${workspaceId}:${callId}`);
   }
 
-  /** Every transcription-agent dispatch the backend creates, so /session only answers for real ones. */
-  async recordAgentDispatch(dispatchId: string, roomName: string, ttlSeconds: number): Promise<void> {
+  /**
+   * Every agent dispatch the backend creates, so /session only answers for real ones. `role` is
+   * whose key a service-issued call key is encrypted to: the transcription agent's, or the voice
+   * agent's (Xyne Colleague). Written before the dispatch itself, so it is never read without it.
+   */
+  async recordAgentDispatch(dispatchId: string, roomName: string, ttlSeconds: number, role: AgentDispatchRole = 'transcription'): Promise<void> {
     if (!this.redis) throw new Error('Redis not initialized');
+    if (role !== 'transcription') await this.redis.set(`agent-dispatch-role:${dispatchId}`, role, 'EX', ttlSeconds);
     await this.redis.set(`agent-dispatch:${dispatchId}`, roomName, 'EX', ttlSeconds);
+  }
+
+  async agentDispatchRole(dispatchId: string): Promise<AgentDispatchRole> {
+    if (!this.redis) throw new Error('Redis not initialized');
+    return (await this.redis.get(`agent-dispatch-role:${dispatchId}`)) === 'voice-agent' ? 'voice-agent' : 'transcription';
   }
 
   /**

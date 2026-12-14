@@ -36,6 +36,7 @@ import {
 import { isPreviewableDocument } from '../../../services/documentThumbnailService';
 import { isHeicAttachment } from '../../../services/heicAttachmentService';
 import { createPreviewUrl } from '../../../services/clients/fileFetchService';
+import { recordingService } from '../../../services/Recording/recordingService';
 import { queryClient } from '../../../services/clients/queryClient';
 import { AttachmentRef } from '../../../machines/attachmentViewerMachine';
 import TxtViewer from '../../FileViewer/TxtViewer';
@@ -56,6 +57,7 @@ import { isCsvFile } from './csvPreview';
 import { CopyCopied, CopyDefault } from '@xyne/icons';
 import { useClipboard } from '../../../hooks/useClipboard';
 import { cn } from '../../../utils/classNames';
+import { sealedTranscriptCallId } from '../../../utils/callMessage';
 import { useSelector } from '@xstate/react';
 import {
   attachmentViewerActor,
@@ -289,7 +291,7 @@ const Preview: React.FC<{
               isInGrid ? 'w-full h-full' : 'w-full h-full min-h-[180px]',
             )}
           >
-            <div className='bg-card rounded-lg p-3 shadow-sm border border-border'>{docIcon}</div>
+            <div className='bg-card rounded-lg p-3 shadow-xs border border-border'>{docIcon}</div>
             <div className='text-center'>
               <div className='text-sm font-semibold text-foreground'>{ext}</div>
               <div className='text-xs text-muted-foreground'>{size}</div>
@@ -412,7 +414,7 @@ const Preview: React.FC<{
       />
     ) : (
       isVideo && (
-        <div className='absolute inset-0 flex items-center justify-center bg-black bg-opacity-30'>
+        <div className='absolute inset-0 flex items-center justify-center bg-black/30'>
           <Video
             height={fixedHeight}
             width={imageWidth || 300}
@@ -431,7 +433,7 @@ const Preview: React.FC<{
   if (compact) {
     return (
       <div className='w-full h-full bg-muted flex flex-col items-center justify-center gap-2 p-2'>
-        <div className='bg-card rounded-lg p-2 shadow-sm border border-border'>{icon}</div>
+        <div className='bg-card rounded-lg p-2 shadow-xs border border-border'>{icon}</div>
       </div>
     );
   }
@@ -443,7 +445,7 @@ const Preview: React.FC<{
         !isInGrid && 'min-h-[256px]',
       )}
     >
-      <div className='bg-card rounded-lg p-3 shadow-sm border border-border'>{icon}</div>
+      <div className='bg-card rounded-lg p-3 shadow-xs border border-border'>{icon}</div>
       <div className='text-center'>
         <div className='text-sm font-semibold text-foreground'>{extension}</div>
         <div className='text-xs text-muted-foreground'>{formattedSize}</div>
@@ -482,7 +484,7 @@ const ActionTray: React.FC<{
   return (
     <div className='absolute top-2 right-2 z-10 opacity-0 group-hover/attachment:opacity-100 transition-opacity duration-200'>
       {!isMobile && (
-        <div className='flex items-center justify-between bg-background/90 backdrop-blur-sm rounded-lg p-1 shadow-lg border border-border'>
+        <div className='flex items-center justify-between bg-background/90 backdrop-blur-xs rounded-lg p-1 shadow-lg border border-border'>
           {imageBlob && (
             <button
               onClick={e => {
@@ -509,6 +511,18 @@ const ActionTray: React.FC<{
     </div>
   );
 };
+
+/** Save a file the browser already holds (a sealed transcript's opened text). */
+function saveFileLocally(file: Blob, fileName: string): void {
+  const url = URL.createObjectURL(file);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
 
 /**
  * Inline Text File Renderer - Uses existing TxtViewer component with collapse
@@ -551,7 +565,12 @@ const InlineTextFile: React.FC<{
     return fileName;
   };
 
-  const isLargeFile = fileData ? fileData.size > 10 * 1024 : false; // 10KB
+  // A sealed (end-to-end encrypted) call transcript: the attachment points at the agent's sealed
+  // object, which the server cannot read. Its text is opened here, in this browser session, and
+  // downloads are saved from that text; the server's download route is never used for it.
+  const sealedCallId = sealedTranscriptCallId(metadata);
+  // The attachment viewer modal re-reads the file from the server, so a sealed one stays inline.
+  const isLargeFile = fileData && !sealedCallId ? fileData.size > 10 * 1024 : false; // 10KB
   const [refetchTrigger, setRefetchTrigger] = useState(0);
 
   const meta = metadata as { type?: string; version?: number } | undefined;
@@ -569,9 +588,13 @@ const InlineTextFile: React.FC<{
   useEffect(() => {
     const fetchFile = async (): Promise<void> => {
       try {
-        const blob = await createPreviewUrl(attachmentId, {
-          forceRefresh: refetchTrigger > 0,
-        });
+        const blob = sealedCallId
+          ? new Blob([await recordingService.openSealedTranscript(sealedCallId)], {
+              type: 'text/plain',
+            })
+          : await createPreviewUrl(attachmentId, {
+              forceRefresh: refetchTrigger > 0,
+            });
         const file = new File([blob], fileName, { type: 'text/plain' });
         setFileData(file);
         // Clear any previous error when data is successfully received
@@ -584,7 +607,25 @@ const InlineTextFile: React.FC<{
     };
 
     void fetchFile();
-  }, [attachmentId, fileName, refetchTrigger]);
+  }, [attachmentId, fileName, refetchTrigger, sealedCallId]);
+
+  const download = (): void => {
+    if (!sealedCallId) {
+      void downloadAttachment(attachmentId, fileName);
+      return;
+    }
+    // Never through the server's download route: it would hand back the encrypted object.
+    if (fileData) {
+      saveFileLocally(fileData, fileName);
+      return;
+    }
+    void recordingService
+      .openSealedTranscript(sealedCallId)
+      .then(text => saveFileLocally(new Blob([text], { type: 'text/plain' }), fileName))
+      .catch((err: unknown) =>
+        setError(err instanceof Error ? err.message : 'Failed to download file'),
+      );
+  };
 
   if (isLoading) {
     return (
@@ -657,7 +698,7 @@ const InlineTextFile: React.FC<{
             type='button'
             onClick={e => {
               e.stopPropagation();
-              void downloadAttachment(attachmentId, fileName);
+              download();
             }}
             data-ph-capture-attribute-track-id='download_text_file'
             className='p-2 hover:bg-accent rounded-lg transition-colors'
@@ -697,7 +738,7 @@ const InlineTextFile: React.FC<{
           type='button'
           onClick={e => {
             e.stopPropagation();
-            void downloadAttachment(attachmentId, fileName);
+            download();
           }}
           data-ph-capture-attribute-track-id='download_text_file_inline'
           className='p-2 hover:bg-accent rounded-lg transition-colors'
@@ -1033,7 +1074,7 @@ const InlineVideoPlayer: React.FC<{
       <Menu.Trigger>
         <button
           type='button'
-          className='p-1.5 rounded-md bg-background/90 backdrop-blur-sm text-foreground transition-colors opacity-0 group-hover:opacity-100 border border-border'
+          className='p-1.5 rounded-md bg-background/90 backdrop-blur-xs text-foreground transition-colors opacity-0 group-hover:opacity-100 border border-border'
           title='More options'
           aria-label={`More options for ${fileName}`}
         >
@@ -1132,7 +1173,7 @@ const InlineVideoPlayer: React.FC<{
         }
       >
         <div
-          className={`relative bg-black rounded-lg overflow-hidden border border-border shadow-sm w-full h-full ${isInGrid ? '' : 'max-w-md'}`}
+          className={`relative bg-black rounded-lg overflow-hidden border border-border shadow-xs w-full h-full ${isInGrid ? '' : 'max-w-md'}`}
         >
           {/* Show thumbnail on mobile or until user clicks to play on desktop */}
           {loading ? (
@@ -1181,7 +1222,7 @@ const InlineVideoPlayer: React.FC<{
                     }
                   }}
                   onTouchStart={e => e.stopPropagation()}
-                  className='p-1 flex items-center justify-center gap-1 rounded-md bg-black/60 backdrop-blur-sm text-white hover:bg-black/80 transition-colors'
+                  className='p-1 flex items-center justify-center gap-1 rounded-md bg-black/60 backdrop-blur-xs text-white hover:bg-black/80 transition-colors'
                   title='Play video'
                   aria-label='Play video'
                   data-track-category='MESSAGE_ATTACHMENT'
@@ -1202,7 +1243,7 @@ const InlineVideoPlayer: React.FC<{
                       e.stopPropagation();
                       openModal();
                     }}
-                    className='p-1.5 rounded-md bg-black/60 backdrop-blur-sm text-white hover:bg-black/80 transition-colors'
+                    className='p-1.5 rounded-md bg-black/60 backdrop-blur-xs text-white hover:bg-black/80 transition-colors'
                     title='Expand video'
                     aria-label='Expand video'
                     data-track-category='MESSAGE_ATTACHMENT'
@@ -1337,8 +1378,12 @@ export const MessageAttachment: React.FC<MessageAttachmentProps> = ({
     );
   }
 
-  // Render inline text viewer for .txt files on PC only (mobile shows as regular attachment)
-  if (isTextFile && !compact && !isMobile) {
+  // Render inline text viewer for .txt files on PC only (mobile shows as regular attachment).
+  // A sealed call transcript always renders here: only this viewer opens it in the browser.
+  if (
+    (isTextFile && !compact && !isMobile) ||
+    sealedTranscriptCallId(attachment.metadata as Record<string, unknown> | null) !== null
+  ) {
     const metadata = attachment.metadata as Record<string, unknown> | null;
     return (
       <InlineTextFile
@@ -1403,7 +1448,7 @@ export const MessageAttachment: React.FC<MessageAttachmentProps> = ({
     <>
       <div
         className={cn(
-          'message-attachment group/attachment relative flex flex-col bg-card border border-border rounded-lg overflow-hidden hover:shadow-md transition duration-200 cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2',
+          'message-attachment group/attachment relative flex flex-col bg-card border border-border rounded-lg overflow-hidden hover:shadow-md transition duration-200 cursor-pointer focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:ring-offset-2',
           compact
             ? 'w-16 h-16 '
             : isInGrid
@@ -1464,7 +1509,7 @@ export const MessageAttachment: React.FC<MessageAttachmentProps> = ({
         </div>
 
         {/* Hover overlay for better UX feedback */}
-        <div className='absolute inset-0 bg-black bg-opacity-0 group-hover/attachment:bg-opacity-5 transition duration-200 pointer-events-none' />
+        <div className='absolute inset-0 bg-black/0 group-hover/attachment:bg-black/5 transition duration-200 pointer-events-none' />
       </div>
     </>
   );

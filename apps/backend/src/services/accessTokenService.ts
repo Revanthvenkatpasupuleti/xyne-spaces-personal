@@ -2,13 +2,15 @@
  * Access-token minting on top of an auth session.
  *
  * Every login, workspace switch and refresh mints the JWT the same way: claims from the
- * workspace user, `sid` from the auth session, lifetime capped by the session's expiry.
+ * workspace user, `sid` from the auth session, `wsa` from its access row for the workspace,
+ * lifetime capped by the session's expiry.
  * The cookie writers live here too so the nine inline copies in the auth controllers
  * collapse to one: `xyne_ws_<workspaceId>_token` (the JWT, maxAge = its lifetime) and
  * `xyne_last_workspace` (which workspace `/auth/refresh-session` re-mints for).
  */
 
-import type { Request, Response } from 'express';
+import type { CookieWriter } from '@/framework/api';
+import type { CookieRequest } from '@/utils/publicUrls';
 import { config } from '@/config/env';
 import { jwtService, type JwtPayload } from './jwtService';
 
@@ -26,6 +28,8 @@ export interface MintAccessTokenInput {
   user: AccessTokenSubject;
   /** auth_sessions.id → JWT `sid` claim. */
   sessionId: string;
+  /** auth_session_workspace_access.id of (session, user.workspaceId) → JWT `wsa` claim. */
+  workspaceAccessId: string;
   /** auth_sessions.refreshTokenExpiry: the JWT never outlives the session. */
   refreshTokenExpiry: Date;
 }
@@ -66,7 +70,7 @@ const accessCookieOptions = (overrides?: AccessCookieOverrides) => ({
   path: '/',
 });
 
-export function mintAccessToken({ user, sessionId, refreshTokenExpiry }: MintAccessTokenInput): MintedAccessToken {
+export function mintAccessToken({ user, sessionId, workspaceAccessId, refreshTokenExpiry }: MintAccessTokenInput): MintedAccessToken {
   const lifetimeSeconds = jwtService.getAccessTokenLifetimeSeconds(refreshTokenExpiry);
   const token = jwtService.generateToken(
     {
@@ -77,6 +81,7 @@ export function mintAccessToken({ user, sessionId, refreshTokenExpiry }: MintAcc
       workspaceId: user.workspaceId,
       memberId: user.orgMemberId,
       sid: sessionId,
+      wsa: workspaceAccessId,
     },
     lifetimeSeconds,
   );
@@ -85,7 +90,7 @@ export function mintAccessToken({ user, sessionId, refreshTokenExpiry }: MintAcc
 
 /** Set the JWT cookie for `workspaceId` and point `xyne_last_workspace` at it. */
 export function setAccessCookies(
-  res: Response,
+  res: CookieWriter,
   workspaceId: string,
   minted: MintedAccessToken,
   overrides?: AccessCookieOverrides,
@@ -106,7 +111,7 @@ export function setAccessCookies(
  * Used when a session ends server-side (logout, refresh denied) so the browser does not keep
  * presenting tokens that will only earn it more 401s/403s.
  */
-export function clearAccessCookies(req: Request, res: Response): void {
+export function clearAccessCookies(req: CookieRequest, res: CookieWriter): void {
   for (const cookieName of Object.keys(req.cookies ?? {})) {
     if (cookieName.startsWith(WORKSPACE_TOKEN_COOKIE_PREFIX) && cookieName.endsWith('_token')) {
       res.clearCookie(cookieName, { path: '/' });
@@ -117,7 +122,7 @@ export function clearAccessCookies(req: Request, res: Response): void {
 
 /** Mint and set in one go; returns the minted token for callers that also put it in the body. */
 export function issueAccessCookies(
-  res: Response,
+  res: CookieWriter,
   input: MintAccessTokenInput,
   overrides?: AccessCookieOverrides,
 ): MintedAccessToken {
@@ -137,7 +142,7 @@ export type WorkspaceJwtRead =
  * else `xyne_last_workspace`, else `workspaceId` when given. `expired` lets the caller answer
  * 401 so the client refreshes and retries.
  */
-export function readWorkspaceJwt(req: Request, workspaceId?: string): WorkspaceJwtRead {
+export function readWorkspaceJwt(req: CookieRequest, workspaceId?: string): WorkspaceJwtRead {
   const targetWorkspaceId =
     workspaceId ?? (req.headers['x-workspace-id'] as string | undefined) ?? req.cookies?.[LAST_WORKSPACE_COOKIE];
   if (typeof targetWorkspaceId !== 'string' || !targetWorkspaceId) return { status: 'missing' };
@@ -154,6 +159,6 @@ export function readWorkspaceJwt(req: Request, workspaceId?: string): WorkspaceJ
 }
 
 /** Clear the JWT cookie for one workspace (logout). */
-export function clearWorkspaceTokenCookie(res: Response, workspaceId: string): void {
+export function clearWorkspaceTokenCookie(res: CookieWriter, workspaceId: string): void {
   res.clearCookie(workspaceTokenCookieName(workspaceId), { path: '/' });
 }

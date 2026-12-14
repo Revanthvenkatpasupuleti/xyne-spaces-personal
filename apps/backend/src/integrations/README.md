@@ -237,13 +237,22 @@ Mounted at `/api/integrations/app-desk`. All three require the caller to be the 
 | --- | --- |
 | `GET /channels/:channelId/apps` | Lists the channel's app bindings: `{ success: true, apps: [{ sourceId, installedAppId, appName, isActive, createdAt }] }`. `appName` is `null` when the backing install is gone. |
 | `POST /channels/:channelId/apps` | Connects an app. Body `{ installedAppId }`. Validates the install is in the caller's workspace and holds `desk:write` (APPROVED or PENDINGDELETE), else `404`/`403`. Active duplicate → `409`; an inactive binding is reactivated in place (`200`), otherwise the source row is created (`201`). |
-| `DELETE /channels/:channelId/apps/:installedAppId` | Soft disconnect: sets `isActive=false`, never deletes the row (preserves `ExternalMessage` history, so threads and reply routing survive a reconnect). No active binding → `404`. |
+| `POST /channels/:channelId/apps/:installedAppId` | Soft disconnect: sets `isActive=false`, never deletes the row (preserves `ExternalMessage` history, so threads and reply routing survive a reconnect). No active binding → `404`. |
 
 Both connect paths — this API and APP-channel creation — go through one repository method: `ExternalSourceRepository.connectAppToChannel({ channelId, installedAppId, workspaceId, displayName })` (returns `{ source, outcome: 'created' | 'reactivated' | 'already-connected' }`). Both now produce the two-segment name; APP-channel creation used to override it with the old `app-desk-<channelId>` shape, which bought nothing (no code reads these rows by name) and kept minting fresh single-segment names that were shape-ambiguous with the pre-2026-07-29 rows.
 
 ### Inbound authorization change
 
 `appDeskInbound` no longer requires `deskType === APP`; it accepts any desk channel. The channel-wide gate is replaced by a **per-app binding check**: the caller's `installedAppId` must have an `app-desk` source on the channel — no binding → `403 APP_NOT_CONNECTED` (this closes the pre-existing gap where any `desk:write` app could push into any APP desk), inactive binding → `409 DESK_DISCONNECTED`. Note the permission itself is still enforced per request (`requirePermission('desk:write')` re-reads grants on every call) — the binding is about *which channel* the app may write to, not whether it may write at all.
+
+### Assigning on inbound
+
+`appDeskInbound` accepts two optional fields, the same ones `createTicket` takes:
+
+- **`assignedToEmail`** — the workspace user to assign the ticket to. Unknown email → `404 USER_NOT_FOUND`.
+- **`assignedUserGroupAlias`** — the user group to route the ticket to. Unknown alias → `404 USER_GROUP_NOT_FOUND`. Sent without `assignedToEmail`, the person is picked by the board's assignment rule within that group.
+
+They apply **only when the message creates a ticket**; on a follow-up message to an existing thread they are ignored (use `POST /api/apps/tickets/updateTicket`, which needs `tickets:write`, to reassign). When either is sent, the classification job still classifies and sets priority but does not move the ticket's group or assignee (`runAssignment: false`).
 
 ### Orphan handling
 
@@ -324,7 +333,7 @@ Xyne applies its own headers **last**, so a stored header can never shadow the s
 
 #### Testing a config
 
-`POST /api/apps/installed/:installedAppId/fetch-config/test` (the **Test fetch** button) sends one real signed request over a recent 24-hour window and **ingests nothing**. It reports the rendered request, the status, and whether the response can be read through the configured mapping — a `200` in the wrong shape is reported as a failure, since it would fail the same way inside the worker. Pass a `config` in the body to test unsaved form state, and an optional `channelId` to render `{{channel.*}}` and `{{source.id}}` for a real desk.
+`POST /api/app-management/installed/:installedAppId/fetch-config/test` (the **Test fetch** button) sends one real signed request over a recent 24-hour window and **ingests nothing**. It reports the rendered request, the status, and whether the response can be read through the configured mapping — a `200` in the wrong shape is reported as a failure, since it would fail the same way inside the worker. Pass a `config` in the body to test unsaved form state, and an optional `channelId` to render `{{channel.*}}` and `{{source.id}}` for a real desk.
 
 #### Response
 

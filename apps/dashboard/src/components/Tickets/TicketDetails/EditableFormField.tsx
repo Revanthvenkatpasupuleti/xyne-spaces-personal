@@ -64,6 +64,33 @@ const normalizeBooleanSaveValue = (value: string): 'true' | 'false' | null => {
   return null;
 };
 
+// An https:// or www. link (not http://). Brackets stay in the link only when balanced, so
+// ".../Mercury_(planet)" keeps its ")" but "(see https://x.com)" doesn't; trailing punctuation is dropped.
+const LINK_REGEX =
+  /((?:https:\/\/|(?<![\w./:@-])www\.)(?:[^\s<()[\]]|\([^\s<()]*\)|\[[^\s<[\]]*\])*(?:[^\s<()[\].,:;"'!?]|\([^\s<()]*\)|\[[^\s<[\]]*\]))/i;
+
+// Turn links in a text value into anchors. Clicks/keys stop at the link so they don't open the editor.
+const renderWithLinks = (text: string): React.ReactNode[] =>
+  text.split(LINK_REGEX).map((part, i) =>
+    i % 2 === 1 ? (
+      <a
+        key={i}
+        href={/^https:\/\//i.test(part) ? part : `https://${part}`}
+        target='_blank'
+        rel='noopener noreferrer'
+        className='text-primary hover:underline'
+        onClick={e => e.stopPropagation()}
+        onKeyDown={e => e.stopPropagation()}
+        data-track-category='TicketDetails'
+        data-track-name='ClickFieldLink'
+      >
+        {part}
+      </a>
+    ) : (
+      part
+    ),
+  );
+
 // Helper to extract array from JSON value for MULTI_SELECT
 const jsonToArray = (value: ReadonlyJSONValue): string[] => {
   if (Array.isArray(value)) {
@@ -127,12 +154,17 @@ const ReadModeValue = ({
 
 export const EditableFormField: React.FC<EditableFormFieldProps> = ({
   fieldName,
-  fieldValue,
+  fieldValue: rawFieldValue,
   fieldType,
   fieldEnum,
   onSave,
   readOnly = false,
 }) => {
+  // DATE values are read as full ISO strings; the date input and the change check use YYYY-MM-DD.
+  const fieldValue =
+    fieldType === FormFieldType.DATE && typeof rawFieldValue === 'string'
+      ? rawFieldValue.slice(0, 10)
+      : rawFieldValue;
   const [isEditing, setIsEditing] = useState(false);
   const beginEdit = (): void => {
     if (readOnly) return;
@@ -285,7 +317,7 @@ export const EditableFormField: React.FC<EditableFormFieldProps> = ({
       return (
         <div className='flex items-center gap-2 w-full'>
           <span
-            className='text-sm text-muted-foreground w-[186px] flex-shrink-0 overflow-x-auto whitespace-nowrap'
+            className='text-sm text-muted-foreground w-[186px] shrink-0 overflow-x-auto whitespace-nowrap'
             title={fieldName}
           >
             {fieldName}
@@ -313,7 +345,7 @@ export const EditableFormField: React.FC<EditableFormFieldProps> = ({
       return (
         <div className='flex items-center gap-2 w-full'>
           <span
-            className='text-sm text-muted-foreground w-[186px] flex-shrink-0 overflow-x-auto whitespace-nowrap'
+            className='text-sm text-muted-foreground w-[186px] shrink-0 overflow-x-auto whitespace-nowrap'
             title={fieldName}
           >
             {fieldName}
@@ -326,7 +358,7 @@ export const EditableFormField: React.FC<EditableFormFieldProps> = ({
               onChange={e => setEditValue(e.target.value)}
               onBlur={() => handleSave()}
               onKeyDown={handleKeyDown}
-              className='w-full text-sm text-foreground bg-background border border-input rounded px-2 py-1 outline-none focus:border-blue-500'
+              className='w-full text-sm text-foreground bg-background border border-input rounded px-2 py-1 outline-hidden focus:border-blue-500'
               data-track-category='Tickets'
               data-track-name='EditDateField'
               data-track-metadata={JSON.stringify({ fieldName })}
@@ -342,7 +374,7 @@ export const EditableFormField: React.FC<EditableFormFieldProps> = ({
       return (
         <div className='flex items-center gap-2 w-full'>
           <span
-            className='text-sm text-muted-foreground w-[186px] flex-shrink-0 overflow-x-auto whitespace-nowrap'
+            className='text-sm text-muted-foreground w-[186px] shrink-0 overflow-x-auto whitespace-nowrap'
             title={fieldName}
           >
             {fieldName}
@@ -375,7 +407,7 @@ export const EditableFormField: React.FC<EditableFormFieldProps> = ({
       return (
         <div className='flex items-center gap-2 w-full'>
           <span
-            className='text-sm text-muted-foreground w-[186px] flex-shrink-0 overflow-x-auto whitespace-nowrap'
+            className='text-sm text-muted-foreground w-[186px] shrink-0 overflow-x-auto whitespace-nowrap'
             title={fieldName}
           >
             {fieldName}
@@ -402,12 +434,12 @@ export const EditableFormField: React.FC<EditableFormFieldProps> = ({
       return (
         <div className='flex items-start gap-2 w-full'>
           <span
-            className='text-sm text-muted-foreground w-[186px] flex-shrink-0 overflow-x-auto whitespace-nowrap'
+            className='text-sm text-muted-foreground w-[186px] shrink-0 overflow-x-auto whitespace-nowrap'
             title={fieldName}
           >
             {fieldName}
           </span>
-          <div className='flex-1 bg-background border border-input rounded outline-none focus:border-blue-500 focus-within:border-blue-500'>
+          <div className='flex-1 bg-background border border-input rounded outline-hidden focus:border-blue-500 focus-within:border-blue-500'>
             <SearchUserV2
               options={usersSearchResults || []}
               selectedUsers={selectedUsers}
@@ -429,12 +461,12 @@ export const EditableFormField: React.FC<EditableFormFieldProps> = ({
       return (
         <div className='flex items-start gap-2 w-full'>
           <span
-            className='text-sm text-muted-foreground w-[186px] flex-shrink-0 overflow-x-auto whitespace-nowrap'
+            className='text-sm text-muted-foreground w-[186px] shrink-0 overflow-x-auto whitespace-nowrap'
             title={fieldName}
           >
             {fieldName}
           </span>
-          <div className='flex-1 bg-background border border-input rounded outline-none focus:border-blue-500 focus-within:border-blue-500'>
+          <div className='flex-1 bg-background border border-input rounded outline-hidden focus:border-blue-500 focus-within:border-blue-500'>
             <TicketFieldSelector
               selectedValue={selectedTicketValue || null}
               onSelect={ticketXyneId => {
@@ -450,7 +482,7 @@ export const EditableFormField: React.FC<EditableFormFieldProps> = ({
     return (
       <div className='flex items-center gap-2 w-full'>
         <span
-          className='text-sm text-muted-foreground w-[186px] flex-shrink-0 overflow-x-auto whitespace-nowrap'
+          className='text-sm text-muted-foreground w-[186px] shrink-0 overflow-x-auto whitespace-nowrap'
           title={fieldName}
         >
           {fieldName}
@@ -463,7 +495,7 @@ export const EditableFormField: React.FC<EditableFormFieldProps> = ({
             onChange={e => setEditValue(e.target.value)}
             onBlur={() => handleSave()}
             onKeyDown={handleKeyDown}
-            className='w-full text-sm text-foreground bg-background border border-input rounded px-2 py-1 outline-none focus:border-blue-500'
+            className='w-full text-sm text-foreground bg-background border border-input rounded px-2 py-1 outline-hidden focus:border-blue-500'
             data-track-category='Tickets'
             data-track-name='EditTextField'
             data-track-metadata={JSON.stringify({ fieldName, fieldType })}
@@ -527,7 +559,7 @@ export const EditableFormField: React.FC<EditableFormFieldProps> = ({
         </span>
         <ReadModeValue
           readOnly={readOnly}
-          className='min-w-0 break-words rounded px-1 py-0.5 text-[13px]'
+          className='min-w-0 wrap-break-word rounded px-1 py-0.5 text-[13px]'
           onEdit={beginEdit}
           trackName='EditTicketField'
           trackMetadata={JSON.stringify({ fieldName, fieldType, fieldValue })}
@@ -554,13 +586,15 @@ export const EditableFormField: React.FC<EditableFormFieldProps> = ({
       </span>
       <ReadModeValue
         readOnly={readOnly}
-        className='min-w-0 break-words rounded px-1 py-0.5 text-[13px]'
+        className='min-w-0 wrap-break-word rounded px-1 py-0.5 text-[13px]'
         onEdit={beginEdit}
         trackName='EditField'
         trackMetadata={JSON.stringify({ fieldName, fieldType, fieldValue })}
       >
         {displayValue ? (
-          <span className='font-medium text-foreground'>{displayValue}</span>
+          <span className='font-medium text-foreground'>
+            {fieldType === FormFieldType.STRING ? renderWithLinks(displayValue) : displayValue}
+          </span>
         ) : (
           <span className='text-muted-foreground/60'>Empty</span>
         )}

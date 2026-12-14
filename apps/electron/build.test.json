@@ -1,6 +1,9 @@
 {
   "appId": "com.xyne.spaces",
   "productName": "Xyne Spaces",
+  "extraMetadata": {
+    "XYNE_DEVICE_CA_FILE": "ca.cert"
+  },
 
   "directories": {
     "output": "release/local"
@@ -22,10 +25,15 @@
   ],
 
   "asarUnpack": [
-    "native/mic-monitor/mic-monitor"
+    "native/mic-monitor/mic-monitor",
+    "native/transit-key/transit-key",
+    "native/transit-key/transit-key.exe"
   ],
 
+  "beforePack": "scripts/before-pack.js",
+
   "mac": {
+    "files": ["native/transit-key/transit-key"],
     "icon": "assets/images/xyne.png",
 
     "target": [

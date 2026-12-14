@@ -1,4 +1,5 @@
 import { TicketStatusV2, TicketPriority, type EntityLinkOwner } from '@xyne/shared';
+import { type UnreadableString } from '@xyne/spec';
 
 export interface CreateTicketRequest {
   /** Internal idempotency hook (used by FLOW materialization). */
@@ -27,10 +28,8 @@ export interface CreateTicketRequest {
   rootId?: string; // FLOW root ticket id for this materialized step ticket.
   closedAt?: Date;
   closedBy?: string;
-  sourceConversationId?: string;
   entityLinkContext?: EntityLinkOwner;
   sourceMessageId?: string; // Source message this ticket was created from (create-from-message flows)
-  excludedChatAttachmentIds?: string[]; // IDs of chat attachments to exclude when creating from conversation
   draftAttachmentIds?: string[]; // IDs of draft attachments to transfer to ticket when creating from conversation
   dynamicFields?: Record<string, string>; // Dynamic form field values for the ticket
   workflowType?: string; // Optional workflow type for automation
@@ -44,6 +43,7 @@ export interface CreateTicketRequest {
 export interface GetTicketDetailsResponse {
   id: string;
   title: string;
+  /** The description the create request sent (the stored Ticket.description is sealed). */
   description: string;
   status: TicketStatusV2;
   createdBy: string;
@@ -64,22 +64,15 @@ export interface GetTicketDetailsResponse {
   updatedAt: Date;
 }
 
-export interface TicketDuplicateCheckRequest {
-  title: string;
-  description: string;
-  projectId: string;
-  limit?: number;
-  channelId?: string;
-}
-
 export interface TicketDuplicateCandidate {
   id: string;
   xyneId?: string;
-  title: string;
-  description: string;
+  /** Search hit text: plain, or a sealed column as the search read it (see resultTransform HitText). */
+  title: string | UnreadableString;
+  description: string | UnreadableString;
   boardId?: string;
   status?: string;
-  stage?: string;
+  stage?: string | UnreadableString;
   relevanceScore?: number;
   channelId?: string;
   conversationId?: string;
@@ -98,11 +91,6 @@ export interface TicketDuplicateCheckAnalysis {
     score: number;
     relation?: 'duplicate' | 'regression' | 'related' | 'unrelated';
   }>;
-}
-
-export interface TicketDuplicateCheckResponse {
-  candidates: TicketDuplicateCandidate[];
-  analysis: TicketDuplicateCheckAnalysis;
 }
 
 /**
@@ -131,15 +119,4 @@ export interface TicketBoardAnalysis {
   suggestedBoardId: string | null;
   suggestedBoardName: string | null;
   error?: string;
-}
-
-export interface TicketBoardSuggestionRequest {
-  title: string;
-  description: string;
-  projectId: string;
-}
-
-export interface TicketBoardSuggestionResponse {
-  candidates: TicketBoardCandidate[];
-  analysis: TicketBoardAnalysis;
 }

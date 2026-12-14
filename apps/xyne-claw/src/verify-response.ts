@@ -26,13 +26,16 @@
  * and a 401 there silently fails the verifier open (no verification at all).
  * The main model is always accessible since the agent itself uses it.
  */
-import { LITELLM, litellmEndpoint } from "./config.js";
+import { LITELLM } from "./config.js";
+import { chatCompletionsEndpoint } from "./data-plane.js";
+import { sliceOutsideMarkers } from "./markers.js";
 
 import { createLogger } from "./logger.js";
 import { metric } from "./metrics.js";
 import { optEnabled } from "./optimizations.js";
 import { recordJudgeOutcome } from "./judge-trace.js";
 import { holdErrors, holdThreshold, passThreshold, precheckEnabled, runPrecheck, type PrecheckAsk } from "./verify-prefilter.js";
+import { recordChatCompletion } from "./llm-usage.js";
 const log = createLogger("verify-response");
 
 // Same rationale as the goal judge: LiteLLM can be slow under load and a
@@ -107,7 +110,7 @@ export function extractEvidenceDigest(
   const push = (name: string | undefined, text: string) => {
     if (!text.trim()) return;
     const labelled = name ? `[${name}] ${text}` : text;
-    chunks.push(labelled.slice(0, PER_RESULT_MAX_CHARS));
+    chunks.push(sliceOutsideMarkers(labelled, 0, PER_RESULT_MAX_CHARS));
   };
 
   for (const msg of messages) {
@@ -132,7 +135,7 @@ export function extractEvidenceDigest(
   // Keep the MOST RECENT results — later turns reflect the final state the
   // draft is describing (sliding window over the tail, same as goalRelooper).
   let out = chunks.join("\n---\n");
-  if (out.length > maxChars) out = out.slice(-maxChars);
+  if (out.length > maxChars) out = sliceOutsideMarkers(out, -maxChars);
   return out;
 }
 
@@ -249,7 +252,9 @@ export async function verifyResponse(input: VerifyResponseInput, deps: VerifyRes
 }
 
 async function llmVerify(input: VerifyResponseInput): Promise<ResponseVerdict | null> {
-  if (!LITELLM.apiKey) return null;
+  // The draft and evidence are markers; the data plane fills them.
+  const endpoint = chatCompletionsEndpoint();
+  if (!endpoint) return null;
 
   const systemPrompt = input.criteria?.trim()
     ? SYSTEM_PROMPT + criteriaAppendix(input.criteria)
@@ -262,15 +267,16 @@ async function llmVerify(input: VerifyResponseInput): Promise<ResponseVerdict | 
     input.evidenceDigest,
     "",
     "--- Draft response to verify ---",
-    input.draft.slice(0, DRAFT_MAX_CHARS),
+    sliceOutsideMarkers(input.draft, 0, DRAFT_MAX_CHARS),
   ].join("\n");
 
   try {
-    const res = await fetch(litellmEndpoint("/v1/chat/completions"), {
+    const startedAt = Date.now();
+    const res = await fetch(endpoint.url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${LITELLM.apiKey}`,
+        Authorization: `Bearer ${endpoint.key}`,
       },
       body: JSON.stringify({
         model: LITELLM.model,
@@ -294,6 +300,7 @@ async function llmVerify(input: VerifyResponseInput): Promise<ResponseVerdict | 
     const data = (await res.json()) as {
       choices?: Array<{ message?: { tool_calls?: Array<{ function?: { arguments?: string } }> } }>;
     };
+    recordChatCompletion("verify", LITELLM.model, data, { startedAt });
     const raw = data.choices?.[0]?.message?.tool_calls?.[0]?.function?.arguments;
     if (!raw) {
       log.warn("[verify-response] no tool_call in response — verifier unavailable");

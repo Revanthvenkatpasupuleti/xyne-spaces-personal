@@ -5,11 +5,10 @@ import {
   X,
   Sparkles,
   ArrowRight,
-  // Disabled (LLM)
-  // AlignLeft,
-  // CheckCheck,
-  // Maximize2,
-  // Minimize2,
+  AlignLeft,
+  CheckCheck,
+  Maximize2,
+  Minimize2,
   RefreshCw,
   ExternalLink,
 } from 'lucide-react';
@@ -23,13 +22,12 @@ export interface AIQuickRewriteAction {
   icon: React.ReactNode;
 }
 
-// Disabled (LLM)
-// const QUICK_REWRITE_ACTIONS: ReadonlyArray<AIQuickRewriteAction> = [
-//   { id: 'polish', label: 'Polish', icon: <AlignLeft size={14} /> },
-//   { id: 'formalise', label: 'Formalize', icon: <CheckCheck size={14} /> },
-//   { id: 'elaborate', label: 'Elaborate', icon: <Maximize2 size={14} /> },
-//   { id: 'shorten', label: 'Shorten', icon: <Minimize2 size={14} /> },
-// ];
+const QUICK_REWRITE_ACTIONS: ReadonlyArray<AIQuickRewriteAction> = [
+  { id: 'polish', label: 'Polish', icon: <AlignLeft size={14} /> },
+  { id: 'formalise', label: 'Formalize', icon: <CheckCheck size={14} /> },
+  { id: 'elaborate', label: 'Elaborate', icon: <Maximize2 size={14} /> },
+  { id: 'shorten', label: 'Shorten', icon: <Minimize2 size={14} /> },
+];
 
 interface AIComposerPanelProps {
   onAskAISubmit: (instruction: string) => void;
@@ -78,7 +76,7 @@ export const AIComposerPanel = ({
       transition={{ duration: 0.2 }}
     >
       {/* Top bar */}
-      <div className='flex items-center justify-between px-3 py-2 flex-shrink-0'>
+      <div className='flex items-center justify-between px-3 py-2 shrink-0'>
         <div className='flex items-center gap-2'>
           <div className='relative flex items-center justify-center w-5 h-5 rounded-md bg-red-400'>
             <Sparkles size={11} className='text-white' />
@@ -132,7 +130,7 @@ export const AIComposerPanel = ({
       </div>
 
       {/* Animated border input */}
-      <div className='flex-shrink-0 px-3 pb-3'>
+      <div className='shrink-0 px-3 pb-3'>
         <div className='xyne-ai-prompt-border-wrap'>
           <div className='rounded-full bg-background flex items-end gap-1.5 px-3.5 py-2'>
             <textarea
@@ -151,7 +149,7 @@ export const AIComposerPanel = ({
               disabled={disabled}
               placeholder='What do you need?'
               rows={1}
-              className='flex-1 bg-transparent text-sm outline-none resize-none leading-snug placeholder:text-muted-foreground/50 min-h-[20px] max-h-[120px] py-0.5'
+              className='flex-1 bg-transparent text-sm outline-hidden resize-none leading-snug placeholder:text-muted-foreground/50 min-h-[20px] max-h-[120px] py-0.5'
               data-track-category='Support'
               data-track-name='AIComposerTextareaKeydown'
             />
@@ -186,16 +184,14 @@ interface AIRefineDropdownProps {
 }
 
 export const AIRefineDropdown = ({
-  // Disabled (LLM)
-  // onQuickRewrite,
+  onQuickRewrite,
   onAskAI,
   onRerunDraft,
   onSeeSources,
   showSeeSources = false,
   agentName,
   disabled = false,
-  // Disabled (LLM)
-  // showQuickRewrite = true,
+  showQuickRewrite = true,
 }: AIRefineDropdownProps): ReactElement => {
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -244,8 +240,6 @@ export const AIRefineDropdown = ({
             exit={{ opacity: 0, scale: 0.96, y: 4 }}
             transition={{ duration: 0.12 }}
           >
-            {/* Disabled (LLM) */}
-            {/*
             {showQuickRewrite && (
               <>
                 <div className='px-3 pt-2.5 pb-1'>
@@ -277,7 +271,6 @@ export const AIRefineDropdown = ({
                 <div className='border-t border-border my-1' />
               </>
             )}
-            */}
 
             <div className='px-3 pt-1 pb-1'>
               <p className='text-[10px] font-semibold uppercase tracking-wider text-muted-foreground'>

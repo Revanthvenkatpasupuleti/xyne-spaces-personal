@@ -1,24 +1,38 @@
-import { Request, Response } from 'express';
+import type { IncomingHttpHeaders } from 'node:http';
+// import { Request, Response } from 'express';
 import { classifyQueryIntent } from './index';
-import { cacContextFromRequest } from '@/services/cacConfigService';
+import { cacContextOf } from '@/services/cacConfigService';
+import type { AuthenticatedUser } from '@/types/express';
 
-/** GET /api/vespaSearch/intent?q= → `{ success, data: QueryIntent | null }` */
-export const queryIntentHandler = async (req: Request, res: Response): Promise<void> => {
-  const userId = (req as any).user?.id;
-  const workspaceId = (req as any).user?.workspaceId;
+/** The intent answer: its status and JSON body (the handler sends it; the typed controller returns it). */
+export type QueryIntentAnswer = { status: number; body: { success: boolean; error?: string; data?: unknown } };
+
+/** The classification behind GET /api/vespaSearch/intent, for a checked `q`, the caller and the request headers (`x-route-env`). */
+export const queryIntentFor = async (
+  q: string,
+  user: AuthenticatedUser | undefined,
+  headers: Readonly<IncomingHttpHeaders>,
+): Promise<QueryIntentAnswer> => {
+  const userId = user?.id;
+  const workspaceId = user?.workspaceId;
   if (!userId) {
-    res.status(401).json({ success: false, error: 'Unauthorized' });
-    return;
+    return { status: 401, body: { success: false, error: 'Unauthorized' } };
   }
   if (!workspaceId) {
-    res.status(403).json({ success: false, error: 'Forbidden: workspace context required' });
-    return;
+    return { status: 403, body: { success: false, error: 'Forbidden: workspace context required' } };
   }
 
-  const intent = await classifyQueryIntent(req.query.q as string, {
+  const intent = await classifyQueryIntent(q, {
     userId,
     workspaceId,
-    cac: cacContextFromRequest(req),
+    cac: cacContextOf(user, headers),
   });
-  res.json({ success: true, data: intent });
+  return { status: 200, body: { success: true, data: intent } };
 };
+
+// DISABLED: route removed (GET /api/vespaSearch/intent); kept for reference. Re-enable by uncommenting.
+// /** GET /api/vespaSearch/intent?q= → `{ success, data: QueryIntent | null }` */
+// export const queryIntentHandler = async (req: Request, res: Response): Promise<void> => {
+//   const { status, body } = await queryIntentFor(req.query.q as string, (req as any).user, req.headers);
+//   res.status(status).json(body);
+// };

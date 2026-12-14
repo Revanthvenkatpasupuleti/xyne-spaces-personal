@@ -87,6 +87,7 @@ import { v4 as uuidv4 } from 'uuid';
 import type { ReadonlyJSONValue } from '@rocicorp/zero';
 import { canvasService } from '../../../services/Canvas/canvasService';
 import { mutators } from '../../../zero/mutators';
+import { surfaceMutationError } from '../../../utils/zeroMutationToast';
 import { useCachedQuery } from '../../../hooks/useCachedQuery';
 import { useCurrentUserGroupIds } from '../../../hooks/useUserGroup';
 import { logger, Event } from '../../../utils/logger';
@@ -251,6 +252,12 @@ const CanvasScreen: React.FC<CanvasScreenProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [showSendConfirmation, setShowSendConfirmation] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
+  const canShareCanvas = Boolean(
+    selectedCanvas &&
+    (selectedCanvas.createdBy === user?.id ||
+      selectedCanvas.accessLevel === CanvasRole.OWNER ||
+      selectedCanvas.accessLevel === CanvasRole.EDITOR),
+  );
   const [selectedTheme, setSelectedTheme] = useState('white');
   const [collaborators, setCollaborators] = useState<CollaboratorInfo[]>([]);
   const {
@@ -278,6 +285,9 @@ const CanvasScreen: React.FC<CanvasScreenProps> = ({
   const titleAutoFocusCanvasIdRef = useRef<string | null>(null);
   const titleAutoFocusConsumedCanvasIdRef = useRef<string | null>(null);
   const selectedCanvasRef = useRef(selectedCanvas);
+  const openCommentShareModal = (commentCanvasId: string): void => {
+    if (selectedCanvasRef.current?.id === commentCanvasId) setShowShareModal(true);
+  };
   const isCreatingRef = useRef(isCreating);
   const isSavingRef = useRef(isSaving);
   const isEditingMessageRef = useRef(isEditingMessage);
@@ -464,10 +474,6 @@ const CanvasScreen: React.FC<CanvasScreenProps> = ({
         isSameSelectedCanvasState(previous, canvas) ? previous : canvas,
       );
 
-      if (canvas.id !== lastCanvasId) {
-        setLastCanvasId(canvas.id);
-      }
-
       const isNewCanvas = initializedCanvasIdRef.current !== canvas.id;
       if (isNewCanvas) {
         setCurrentTitle(canvas.title);
@@ -503,9 +509,15 @@ const CanvasScreen: React.FC<CanvasScreenProps> = ({
     adminChannelIds,
     queryClient,
     queueTitleAutoFocus,
-    lastCanvasId,
-    setLastCanvasId,
   ]);
+
+  // Remember the last canvas for the /chat/canvas page only. Embedded instances
+  // (e.g. several canvases in a stream) must not write it, or they fight over one value.
+  const selectedCanvasId = selectedCanvas?.id;
+  useEffect(() => {
+    if (!isOnChatCanvasPage || !selectedCanvasId) return;
+    setLastCanvasId(selectedCanvasId);
+  }, [isOnChatCanvasPage, selectedCanvasId, setLastCanvasId]);
 
   useEffect(() => {
     if (
@@ -718,7 +730,8 @@ const CanvasScreen: React.FC<CanvasScreenProps> = ({
         void z.mutate(
           mutators.messages.send({
             conversationId: state.conversationId,
-            content: contentWithLink,
+            // Trimmed here: the server stores the content as received (it may be encrypted).
+            content: contentWithLink.trim(),
             type: MessageType.USER,
             timestamp: Date.now(),
             messageId: uuidv4(),
@@ -732,7 +745,8 @@ const CanvasScreen: React.FC<CanvasScreenProps> = ({
         void z.mutate(
           mutators.conversations.send({
             channelId: state.channelId,
-            content: contentWithLink,
+            // Trimmed here: the server stores the content as received (it may be encrypted).
+            content: contentWithLink.trim(),
             type: MessageType.USER,
             conversationId: uuidv4(),
             messageId: uuidv4(),
@@ -1292,7 +1306,7 @@ const CanvasScreen: React.FC<CanvasScreenProps> = ({
 
   // Shared metrics for the header's 28px icon buttons.
   const headerIconButtonClass =
-    'relative flex size-7 shrink-0 items-center justify-center rounded-lg text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
+    'relative flex size-7 shrink-0 items-center justify-center rounded-lg text-foreground transition-colors hover:bg-accent focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring';
 
   return (
     <div className='relative h-full bg-muted flex' data-component='CanvasScreen'>
@@ -1368,7 +1382,7 @@ const CanvasScreen: React.FC<CanvasScreenProps> = ({
                           trigger={
                             <button
                               type='button'
-                              className='flex shrink-0 items-center justify-center rounded-lg py-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring'
+                              className='flex shrink-0 items-center justify-center rounded-lg py-2 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring'
                               aria-label='Canvas details'
                               data-testid='canvas-details-button'
                               data-track-category='CANVAS'
@@ -1660,7 +1674,7 @@ const CanvasScreen: React.FC<CanvasScreenProps> = ({
               {/* Decorative scroll fade below the header row */}
               <div
                 aria-hidden='true'
-                className='h-3 w-full shrink-0 bg-gradient-to-b from-background to-transparent'
+                className='h-3 w-full shrink-0 bg-linear-to-b from-background to-transparent'
               />
             </div>
 
@@ -1790,6 +1804,7 @@ const CanvasScreen: React.FC<CanvasScreenProps> = ({
                     trackEditedRecordingSummaryBlocks={Boolean(isCallDetailedSummaryCanvas)}
                     onFileUpload={handleFileUpload}
                     onChange={handleCollaborativeContentChange}
+                    onShareCanvas={canShareCanvas ? openCommentShareModal : undefined}
                     onCollaboratorsChange={handleCollaboratorsChange}
                     initialLegacyContent={selectedCanvas.content}
                     initialBlockIdToFocus={blockIdFromUrl}
@@ -1809,6 +1824,7 @@ const CanvasScreen: React.FC<CanvasScreenProps> = ({
                     content={displayedContent}
                     onChange={handleContentChange}
                     onSave={handleSave}
+                    onShareCanvas={canShareCanvas ? openCommentShareModal : undefined}
                     onFileUpload={handleFileUpload}
                     editable={canEdit}
                     placeholder='Start writing your canvas...'
@@ -1871,16 +1887,10 @@ const CanvasScreen: React.FC<CanvasScreenProps> = ({
               }}
               currentUserId={user?.id}
               onDelete={id => {
-                const deleteCanvas = (): void => {
-                  try {
-                    z.mutate(mutators.canvas.delete({ id }));
-                  } catch {
-                    toast.error('Error', {
-                      description: 'Failed to delete canvas. Please try again.',
-                    });
-                  }
-                };
-                void deleteCanvas();
+                void surfaceMutationError(
+                  z.mutate(mutators.canvas.delete({ id })),
+                  'Failed to delete canvas. Please try again.',
+                );
               }}
               onArchiveToggle={handleArchiveToggleCanvas}
               activeFilter={activeFilter}

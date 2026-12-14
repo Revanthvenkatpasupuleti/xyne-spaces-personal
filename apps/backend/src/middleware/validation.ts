@@ -5,21 +5,22 @@ import { AppError } from './errorHandler';
 import { validateProjectIds, validateChannelIds, validateUserIds, validateUserGroupIds, validateBoardIds, validateTicketIds, validateDocTypes, parseIds } from '@/utils/idValidator';
 import { parseDateToTimestamp, parseTimeKeyword } from '@/vespa/src/utils/dateParser';
 
-export const validate = (schema: Joi.ObjectSchema) => {
-  return (req: Request, _res: Response, next: NextFunction): void => {
-    const { error } = schema.validate(req.body);
-
-    if (error) {
-      const errorMessage = error.details
-        .map((detail) => detail.message)
-        .join(', ');
-
-      throw new AppError(`Validation error: ${errorMessage}`, 400);
-    }
-
-    next();
-  };
-};
+// DISABLED: route removed (POST /api/assistant/route, POST /api/vespaSearch/related, POST /api/vespaSearch/discussion-title); kept for reference. Re-enable by uncommenting.
+// export const validate = (schema: Joi.ObjectSchema) => {
+//   return (req: Request, _res: Response, next: NextFunction): void => {
+//     const { error } = schema.validate(req.body);
+//
+//     if (error) {
+//       const errorMessage = error.details
+//         .map((detail) => detail.message)
+//         .join(', ');
+//
+//       throw new AppError(`Validation error: ${errorMessage}`, 400);
+//     }
+//
+//     next();
+//   };
+// };
 
 export const validateParams = (schema: Joi.ObjectSchema) => {
   return (req: Request, _res: Response, next: NextFunction): void => {
@@ -37,33 +38,56 @@ export const validateParams = (schema: Joi.ObjectSchema) => {
   };
 };
 
-export const validateQuery = (schema: Joi.ObjectSchema) => {
-  return (req: Request, _res: Response, next: NextFunction): void => {
-    const { error, value } = schema.validate(req.query, {
-      stripUnknown: true,
-      convert: true
-    });
+// DISABLED: route removed (GET /api/vespaSearch, GET /api/vespaSearch/intent); kept for reference. Re-enable by uncommenting.
+// export const validateQuery = (schema: Joi.ObjectSchema) => {
+//   return (req: Request, _res: Response, next: NextFunction): void => {
+//     const { error, value } = schema.validate(req.query, {
+//       stripUnknown: true,
+//       convert: true
+//     });
+//
+//     if (error) {
+//       const errorMessage = error.details
+//         .map((detail) => detail.message)
+//         .join(', ');
+//
+//       throw new AppError(`Query validation error: ${errorMessage}`, 400);
+//     }
+//
+//     // Assign validated and transformed values back to req.query
+//     req.query = value;
+//
+//     next();
+//   };
+// };
 
-    if (error) {
-      const errorMessage = error.details
-        .map((detail) => detail.message)
-        .join(', ');
-
-      throw new AppError(`Query validation error: ${errorMessage}`, 400);
-    }
-
-    // Assign validated and transformed values back to req.query
-    req.query = value;
-
-    next();
-  };
-};
+// DISABLED: route removed (GET /api/vespaSearch, GET /api/vespaSearch/intent); kept for reference. Re-enable by uncommenting.
+// /**
+//  * Middleware to validate search filters and return empty results for invalid values
+//  */
+// export const validateSearchFilters = () => {
+//   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+//     const checked = await checkSearchFilters(req.query as Record<string, any>);
+//     if (checked.kind === 'answer') {
+//       res.json(checked.body);
+//       return;
+//     }
+//     if (checked.kind === 'error') {
+//       next(checked.error);
+//       return;
+//     }
+//     next();
+//   };
+// };
 
 /**
- * Middleware to validate search filters and return empty results for invalid values
+ * The search filter checks, from the query (validateSearchFilters, and the typed
+ * GET /vespaSearch/claw): a filter that can match nothing answers empty results (`answer`), a bad
+ * one is an `error` (an AppError, as next() was given), else `ok`.
  */
-export const validateSearchFilters = () => {
-  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export async function checkSearchFilters(
+  query: Record<string, any>,
+): Promise<{ kind: 'ok' } | { kind: 'answer'; body: unknown } | { kind: 'error'; error: unknown }> {
     const {
       priority,
       offset = 0,
@@ -87,14 +111,13 @@ export const validateSearchFilters = () => {
       assignee,
       type,
       tags,
-    } = req.query;
+    } = query;
 
     // Validate 'on' filter (specific date)
     if (on) {
       const isValid = parseDateToTimestamp(on as string, 'start') !== null;
       if (!isValid) {
-        res.json({ success: true, data: { grouped: false, results: [], totalCount: 0, offset: Number(offset), limit: Number(limit) } });
-        return;
+        return { kind: 'answer', body: { success: true, data: { grouped: false, results: [], totalCount: 0, offset: Number(offset), limit: Number(limit) } } };
       }
     }
 
@@ -102,8 +125,7 @@ export const validateSearchFilters = () => {
     if (after) {
       const isValid = parseDateToTimestamp(after as string, 'start') !== null;
       if (!isValid) {
-        res.json({ success: true, data: { grouped: false, results: [], totalCount: 0, offset: Number(offset), limit: Number(limit) } });
-        return;
+        return { kind: 'answer', body: { success: true, data: { grouped: false, results: [], totalCount: 0, offset: Number(offset), limit: Number(limit) } } };
       }
     }
 
@@ -111,8 +133,7 @@ export const validateSearchFilters = () => {
     if (before) {
       const isValid = parseDateToTimestamp(before as string, 'end') !== null;
       if (!isValid) {
-        res.json({ success: true, data: { grouped: false, results: [], totalCount: 0, offset: Number(offset), limit: Number(limit) } });
-        return;
+        return { kind: 'answer', body: { success: true, data: { grouped: false, results: [], totalCount: 0, offset: Number(offset), limit: Number(limit) } } };
       }
     }
 
@@ -120,38 +141,37 @@ export const validateSearchFilters = () => {
     if (range) {
       const isValid = parseTimeKeyword(range as string) !== null;
       if (!isValid) {
-        res.json({ success: true, data: { grouped: false, results: [], totalCount: 0, offset: Number(offset), limit: Number(limit) } });
-        return;
+        return { kind: 'answer', body: { success: true, data: { grouped: false, results: [], totalCount: 0, offset: Number(offset), limit: Number(limit) } } };
       }
     }
 
     if (callStatus !== undefined && typeof callStatus !== 'string') {
-      return next(new AppError('callStatus must be a comma-separated string', 400));
+      return { kind: 'error', error: new AppError('callStatus must be a comma-separated string', 400) };
     }
 
     if (callStartsAt !== undefined) {
       const timestamp = Number(callStartsAt);
       if (!Number.isFinite(timestamp)) {
-        return next(new AppError('callStartsAt must be a timestamp', 400));
+        return { kind: 'error', error: new AppError('callStartsAt must be a timestamp', 400) };
       }
       if (!Number.isInteger(timestamp)) {
-        return next(new AppError('callStartsAt must be an integer timestamp', 400));
+        return { kind: 'error', error: new AppError('callStartsAt must be an integer timestamp', 400) };
       }
       if (timestamp < 0) {
-        return next(new AppError('callStartsAt cannot be negative', 400));
+        return { kind: 'error', error: new AppError('callStartsAt cannot be negative', 400) };
       }
     }
 
     if (callEndsAt !== undefined) {
       const timestamp = Number(callEndsAt);
       if (!Number.isFinite(timestamp)) {
-        return next(new AppError('callEndsAt must be a timestamp', 400));
+        return { kind: 'error', error: new AppError('callEndsAt must be a timestamp', 400) };
       }
       if (!Number.isInteger(timestamp)) {
-        return next(new AppError('callEndsAt must be an integer timestamp', 400));
+        return { kind: 'error', error: new AppError('callEndsAt must be an integer timestamp', 400) };
       }
       if (timestamp < 0) {
-        return next(new AppError('callEndsAt cannot be negative', 400));
+        return { kind: 'error', error: new AppError('callEndsAt cannot be negative', 400) };
       }
     }
 
@@ -160,7 +180,7 @@ export const validateSearchFilters = () => {
       const tagValues = (tags as string).split(',').map(t => t.trim());
       const hasIllegalChars = tagValues.some(t => /["()\\]/.test(t));
       if (hasIllegalChars) {
-        return next(new AppError('Invalid tag values: tags cannot contain quote or bracket characters', 400));
+        return { kind: 'error', error: new AppError('Invalid tag values: tags cannot contain quote or bracket characters', 400) };
       }
     }
 
@@ -170,8 +190,7 @@ export const validateSearchFilters = () => {
       const priorityValues = (priority as string).split(',').map(p => p.trim().toUpperCase());
       const allValid = priorityValues.every(p => validPriorities.includes(p));
       if (!allValid) {
-        res.json({ success: true, data: { grouped: false, results: [], totalCount: 0, offset: Number(offset), limit: Number(limit) } });
-        return;
+        return { kind: 'answer', body: { success: true, data: { grouped: false, results: [], totalCount: 0, offset: Number(offset), limit: Number(limit) } } };
       }
     }
 
@@ -181,7 +200,7 @@ export const validateSearchFilters = () => {
         const projectIds = parseIds(projectId as string);
         const validation = await validateProjectIds(projectIds);
         if (validation.invalid.length > 0) {
-          return next(new AppError(`Invalid project IDs: ${validation.invalid.join(', ')}`, 400));
+          return { kind: 'error', error: new AppError(`Invalid project IDs: ${validation.invalid.join(', ')}`, 400) };
         }
       }
 
@@ -190,7 +209,7 @@ export const validateSearchFilters = () => {
         const channelIds = parseIds(inChannel as string);
         const validation = await validateChannelIds(channelIds);
         if (validation.invalid.length > 0) {
-          return next(new AppError(`Invalid channel IDs: ${validation.invalid.join(', ')}`, 400));
+          return { kind: 'error', error: new AppError(`Invalid channel IDs: ${validation.invalid.join(', ')}`, 400) };
         }
       }
 
@@ -199,7 +218,7 @@ export const validateSearchFilters = () => {
         const userIds = parseIds(from as string);
         const validation = await validateUserIds(userIds);
         if (validation.invalid.length > 0) {
-          return next(new AppError(`Invalid user IDs: ${validation.invalid.join(', ')}`, 400));
+          return { kind: 'error', error: new AppError(`Invalid user IDs: ${validation.invalid.join(', ')}`, 400) };
         }
       }
 
@@ -208,7 +227,7 @@ export const validateSearchFilters = () => {
         const userIds = parseIds(withUser as string);
         const validation = await validateUserIds(userIds);
         if (validation.invalid.length > 0) {
-          return next(new AppError(`Invalid user IDs: ${validation.invalid.join(', ')}`, 400));
+          return { kind: 'error', error: new AppError(`Invalid user IDs: ${validation.invalid.join(', ')}`, 400) };
         }
       }
  
@@ -217,7 +236,7 @@ export const validateSearchFilters = () => {
         const docTypes = parseIds(type as string);
         const validation = validateDocTypes(docTypes);
         if (validation.invalid.length > 0) {
-          return next(new AppError(`Invalid document types: ${validation.invalid.join(', ')}`, 400));
+          return { kind: 'error', error: new AppError(`Invalid document types: ${validation.invalid.join(', ')}`, 400) };
         }
       }
 
@@ -226,7 +245,7 @@ export const validateSearchFilters = () => {
         const boardIds = parseIds(board as string);
         const validation = await validateBoardIds(boardIds);
         if (validation.invalid.length > 0) {
-          return next(new AppError(`Invalid board IDs: ${validation.invalid.join(', ')}`, 400));
+          return { kind: 'error', error: new AppError(`Invalid board IDs: ${validation.invalid.join(', ')}`, 400) };
         }
       }
 
@@ -235,7 +254,7 @@ export const validateSearchFilters = () => {
         const ticketIds = parseIds(ticketId as string);
         const validation = await validateTicketIds(ticketIds);
         if (validation.invalid.length > 0) {
-          return next(new AppError(`Invalid ticket IDs: ${validation.invalid.join(', ')}`, 400));
+          return { kind: 'error', error: new AppError(`Invalid ticket IDs: ${validation.invalid.join(', ')}`, 400) };
         }
       }
 
@@ -244,7 +263,7 @@ export const validateSearchFilters = () => {
         const userIds = parseIds(assignee as string);
         const validation = await validateUserIds(userIds);
         if (validation.invalid.length > 0) {
-          return next(new AppError(`Invalid assignee IDs: ${validation.invalid.join(', ')}`, 400));
+          return { kind: 'error', error: new AppError(`Invalid assignee IDs: ${validation.invalid.join(', ')}`, 400) };
         }
       }
 
@@ -253,7 +272,7 @@ export const validateSearchFilters = () => {
         const userIds = parseIds(mentions as string);
         const validation = await validateUserIds(userIds);
         if (validation.invalid.length > 0) {
-          return next(new AppError(`Invalid mention user IDs: ${validation.invalid.join(', ')}`, 400));
+          return { kind: 'error', error: new AppError(`Invalid mention user IDs: ${validation.invalid.join(', ')}`, 400) };
         }
       }
 
@@ -262,7 +281,7 @@ export const validateSearchFilters = () => {
         const channelIds = parseIds(channelMentions as string);
         const validation = await validateChannelIds(channelIds);
         if (validation.invalid.length > 0) {
-          return next(new AppError(`Invalid channel-mention IDs: ${validation.invalid.join(', ')}`, 400));
+          return { kind: 'error', error: new AppError(`Invalid channel-mention IDs: ${validation.invalid.join(', ')}`, 400) };
         }
       }
 
@@ -271,21 +290,20 @@ export const validateSearchFilters = () => {
         const userGroupIds = parseIds(groupMentions as string);
         const validation = await validateUserGroupIds(userGroupIds);
         if (validation.invalid.length > 0) {
-          return next(new AppError(`Invalid group-mention IDs: ${validation.invalid.join(', ')}`, 400));
+          return { kind: 'error', error: new AppError(`Invalid group-mention IDs: ${validation.invalid.join(', ')}`, 400) };
         }
       }
     } catch (error) {
       // If it's already an AppError, pass to error handler
       if (error instanceof AppError) {
-        return next(error);
+        return { kind: 'error', error };
       }
       // Otherwise, wrap in AppError with original error message
-      return next(new AppError(`ID validation failed: ${error}`, 500));
+      return { kind: 'error', error: new AppError(`ID validation failed: ${error}`, 500) };
     }
 
-    next();
-  };
-};
+    return { kind: 'ok' };
+}
 
 /**
  * Zod validation middleware for request body

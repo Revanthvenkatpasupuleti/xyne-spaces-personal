@@ -1,6 +1,8 @@
 import { MessageType } from '@xyne/shared';
 import { config } from '@/config/env';
 import { redisService } from './redisService';
+import { clawDelegationHeaders } from '@/services/clawDelegationToken';
+import { serviceAuthHeaders } from '@/claw/serviceAuth';
 
 /**
  * Clear every in-flight agent-progress signal for a conversation and broadcast
@@ -77,19 +79,22 @@ export function requestClawAgentCancel(params: {
   /** The run to cancel, when the caller knows it. */
   sessionId?: string;
 }): Promise<globalThis.Response> {
+  const url = `${config.xyneClaw.authUrl}/claw/api/v1/agent-chat/${encodeURIComponent(params.agentSlug)}/chat/cancel`;
+  const body = JSON.stringify({
+    conversationId: params.conversationId,
+    ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+  });
   return fetch(
-    `${config.xyneClaw.authUrl}/claw/api/v1/agent-chat/${encodeURIComponent(params.agentSlug)}/chat/cancel`,
+    url,
     {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-user-id': params.userId,
-        ...(config.xyneClaw.s2sKey ? { 'x-s2s-key': config.xyneClaw.s2sKey } : {}),
+        // The user comes from the delegation token; claw-auth ignores x-user-id.
+        ...clawDelegationHeaders(params.userId, { method: 'POST', url, body }),
+        ...serviceAuthHeaders('xyne-claw-auth', 'POST', url),
       },
-      body: JSON.stringify({
-        conversationId: params.conversationId,
-        ...(params.sessionId ? { sessionId: params.sessionId } : {}),
-      }),
+      body,
     },
   );
 }
@@ -98,7 +103,7 @@ export function requestClawAgentCancel(params: {
  * Read-side of the ephemeral "agent is working" signal.
  *
  * xyne-claw-auth writes one hash field per running agent to
- * `agent_progress:conversation:<id>` (see chatController.agentProgress). This
+ * `agent_progress:conversation:<id>` (see chatController.publishAgentProgress). This
  * module is the single reader of that hash, shared by the HTTP rehydrate
  * endpoint (old clients) and the socket snapshot (`agent_progress_sync`), so
  * the two can never disagree on what "running" means.

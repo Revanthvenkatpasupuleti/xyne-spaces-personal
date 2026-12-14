@@ -1,10 +1,9 @@
 export type { ToolDefinition, ToolInputSchema, ConfigField, ToolExecutionContext, PendingQuestion, PendingResponse, UserQuestion, UserQuestionType } from "./tools/types.js";
 export { isUiWidget, userQuestionOptionLabel } from "./types/ui-widget.js";
 export type { UiWidget, UiWidgetType, UserQuestionOption } from "./types/ui-widget.js";
-export { getAllCustomTools, getCustomTool, getToolsBySource } from "./tools/registry.js";
+export { getAllCustomTools, getCustomTool } from "./tools/registry.js";
 export { publishUiWidget } from "./tools/ui-widget.js";
-export { takeLlmCitations, peekLlmCitations, recordLlmCitations } from "./tools/add-citations/tools.js";
-export { respondToUser, COPILOT_SYSTEM_INSTRUCTION } from "./tools/respond-to-user/index.js";
+export { takeLlmCitations, recordLlmCitations } from "./tools/add-citations/tools.js";
 export { SUBAGENT_DEFINITIONS, getSubagentDefinition, findSubagentDefinitionForServer, parseToolsConfig, resolveAgentToolsConfig, isEmptyToolsSelection, grantMatchesToolName, findUnusedGrants, type SubagentDefinition, type AgentToolsConfig, type AgentDelegationTier } from "./tools/subagents/index.js";
 export { SUBAGENT_TEMPLATES, getSubagentTemplate, loadTemplateSamples, UI_TESTER_EVAL_DIR, UI_TESTER_STANDARD_CHECKS, UI_TESTER_HARNESS_TOOLS, UI_TESTER_SANDBOX_TOOLS, type SubagentTemplate, type TemplateSample, type UiTesterStandardKey } from "./tools/subagents/templates.js";
 export { PLATFORM_ONLY_CONFIG_KEYS, stripPlatformConfigKeys } from "./tools/platform-config-keys.js";
@@ -13,7 +12,7 @@ export { OPTIMIZATIONS, OPTIMIZATION_KEYS, OPTIMIZATION_GROUPS, OPTIMIZATION_TIE
 export { PRESENTATION_TOOL_SOURCES, PRESENTATION_CATALOG_SOURCE, isPresentationToolSource } from "./tools/presentation.js";
 export { classifyToolRisk, riskAtOrBelow, TOOL_RISK_LADDER, type ToolRiskLevel } from "./tools/tool-risk.js";
 export { openPaletteMode, openPaletteModeFromTools, openPaletteAdmits, type OpenPaletteMode } from "./tools/open-palette.js";
-export { getSandboxSession, probeSession, cleanupSdlcSandboxCredentialsForContext, buildSandboxStoreKey, sandboxConversationIdFromMeta, sandboxContentType, DEFAULT_REPO_CONFIGS, SBX_GIT, type RepoSetupConfig, type SetupStep, buildEffectiveRepoConfigs, getCachedRepoConfigs, getRepoConfig, getRepoConfigs, getRepoConfigsFor, repoConfigsForWorkspace, setRepoConfigLoader, type RepoConfigLoader, type RepoConfigMap, type RepoConfigOverride, findSandboxKeys, normalizeRepoUrl, rotationVariantNames } from "./tools/sandbox/index.js";
+export { getSandboxSession, probeSession, buildSandboxStoreKey, sandboxConversationIdFromMeta, sandboxContentType, DEFAULT_REPO_CONFIGS, SBX_GIT, type RepoSetupConfig, type SetupStep, buildEffectiveRepoConfigs, getCachedRepoConfigs, getRepoConfig, getRepoConfigs, getRepoConfigsFor, repoConfigsForWorkspace, setRepoConfigLoader, type RepoConfigLoader, type RepoConfigMap, type RepoConfigOverride, isSameTemplateFamily, cleanRepoAddress, normalizeRepoUrl, repoAddressProblem, rotationVariantNames } from "./tools/sandbox/index.js";
 export type { Citation, CitationIconKey } from "./types/citation.js";
 export { citationIconUrl, citationIconKey, iconUrlForKey, toolIconKey, CITATION_ICONS } from "./types/citation.js";
 export type { ClassifierExchange } from "./types/classifier-exchange.js";
@@ -66,11 +65,12 @@ export {
 export type { SkillDiff, SkillForAuthz, ApproverResolution, SkillApprovalAuthz, SkillFileUpdateAuthz } from "./skill-diff/index.js";
 export { createSkillTool, updateSkillTool } from "./tools/skill-management/index.js";
 export { FORK_TO_CONVERSATION_TOOL, forkToConversationTool } from "./tools/conversation-fork/index.js";
-export { FlowBuilder, mdToMrkdwn, buildWriteApprovalFlow, buildWriteResultFlow, buildTwinApprovalFlow, buildUserQuestionFlow, buildCapacityRetryFlow, buildGoalSuggestionFlow, buildAgentCallProposalFlow, buildCloneApprovalFlow, buildSkillUpdateApprovalFlow, buildMcpConfigureFlow, buildMcpSuggestFlow, type McpSuggestConnector, buildProviderSuggestFlow, type ProviderSuggestItem, buildCodeFlow, buildDiffFlow, buildTicketFlow, buildTicketProposalFlow, buildEmailSentFlow, buildChartFlow, buildScheduledJobApprovalFlow, type ScheduledJobApprovalFlowParams, withSpacesAppId } from "./flow/builder.js";
+export { FlowBuilder, mdToMrkdwn, buildWriteApprovalFlow, buildWriteResultFlow, buildTwinApprovalFlow, buildUserQuestionFlow, buildCapacityRetryFlow, buildGoalSuggestionFlow, buildAgentCallProposalFlow, buildCloneApprovalFlow, buildSkillUpdateApprovalFlow, buildMcpSuggestFlow, type McpSuggestConnector, buildProviderSuggestFlow, type ProviderSuggestItem, buildCodeFlow, buildDiffFlow, buildTicketFlow, buildTicketProposalFlow, buildEmailSentFlow, buildChartFlow, buildScheduledJobApprovalFlow, type ScheduledJobApprovalFlowParams, withSpacesAppId } from "./flow/builder.js";
 export type { FlowDefinition, FlowComponent, FlowAction, SelectOption, TicketArtifact, ChartArtifact } from "./flow/builder.js";
 export { buildPlanFlow, PLAN_COMPONENT_ID } from "./flow/plan-flow.js";
+export { cardClickStartsRun } from "./flow/card-runs.js";
 export { isFlowJsonContent, parseFlowJsonComponents, extractTextFromFlowJson, extractCleanTextFromFlowJson } from "./flow/flow-text.js";
-export { buildAgentCardFlow, buildAgentListFlow, buildAgentSummaryFlow, buildAgentUpdateApprovalFlow, agentIdentity, AGENT_COMPONENT_ID, AGENT_EDITS_STATE_KEY, MAX_AGENT_LIST_CARDS } from "./flow/agent-card.js";
+export { buildAgentCardFlow, buildAgentSummaryFlow, buildAgentUpdateApprovalFlow, agentIdentity, AGENT_COMPONENT_ID, AGENT_EDITS_STATE_KEY, MAX_AGENT_LIST_CARDS } from "./flow/agent-card.js";
 export { validateMcpProposal } from "./flow/mcp-proposal.js";
 export type { McpProposal, McpProposalResult } from "./flow/mcp-proposal.js";
 export type {
@@ -97,7 +97,11 @@ export { buildPrFlow, prScreenId, PR_COMPONENT_ID } from "./flow/pr-flow.js";
 export type { PrProvider, PrStatus, PrCardInput, PrIdentity } from "./flow/pr-flow.js";
 export { todoTools, todoWriteTool, todoReadTool, getPlan, clearPlan, PLAN_TOOL_SLUGS, isPlanToolSlug } from "./tools/todo/todo-tools.js";
 export { isReadOnlyJob } from "./tools/sandbox/repo-configs.js";
+// The profile key of the shared read-only sandbox; the signer signs its list fetch-only.
+export { SHARED_SANDBOX_PROFILE_KEY, SHARED_SANDBOX_PROFILE_KEYS, isSharedSandboxProfileKey } from "./tools/sandbox/shared-profile-keys.js";
 export * from "./sdlc/index.js";
+// The git-gateway's signed repository list: signer, runtime and gateway share one format.
+export * from "./git-scope/index.js";
 // The sandbox_unavailable wire contract — shared by the emitting tool, the
 // xyne-claw runtime, and claw-auth run-recovery so the token can't drift.
 export {
@@ -216,3 +220,15 @@ export type { AttachmentFamily, InboundAttachmentFamily } from "./attachment-typ
 export * from "./reply-format/index.js";
 export { LOOP_KINDS, LOOP_COMMANDS, parseLoopKind, withLoopKind, loopCommandFor, loopCommandForWord, loopModeLog, type LoopKind, type LoopKey, type LoopCloseCheck, type LoopCommandDef, type LoopJudge, type CustomLoopInfo, loopFromPayload, resolveLoop } from "./loop-commands.js";
 export { LOOP_SKILL_BUNDLES, LOOP_SKILL_BUNDLE_IDS, LOOP_TEMPLATES, LOOP_TEMPLATE_IDS, DEFAULT_MAX_RETRIES, MAX_SEQUENCE_STEPS, MIN_SEQUENCE_STEPS, fillStepArgs, getLoopTemplate, buildCustomLoopDef, type LoopSequenceStep, type LoopTemplate, type LoopTemplateId, type CustomLoopCommand } from "./loop-templates.js";
+export {
+  createWorkflowSandboxClient,
+  parseWorkflowSandboxRunRequest,
+  runWorkflowSandbox,
+  workflowSandboxConfigFromEnv,
+  WorkflowSandboxRequestError,
+  type WorkflowSandboxConfig,
+  type WorkflowSandboxLanguage,
+  type WorkflowSandboxRunRequest,
+  type WorkflowSandboxRunResult,
+} from "./workflow-sandbox/index.js";
+export { sanitizeCitations, buildValidClfTokens, extractSessionClfTokens, type ValidClf } from "./citation-sanitizer.js";

@@ -59,7 +59,7 @@ const PILL_CLASS =
   'xyne-canvas-citation pointer-events-auto inline-flex items-center align-middle whitespace-nowrap ' +
   'mx-[2px] rounded-[5px] border border-orange-200 bg-orange-50 px-1.5 py-0.5 text-[11px] ' +
   'font-semibold leading-none text-orange-700 transition-colors hover:border-orange-300 hover:bg-orange-100 ' +
-  'hover:text-orange-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-300 ' +
+  'hover:text-orange-800 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-orange-300 ' +
   'dark:border-orange-400/40 dark:bg-orange-400/10 dark:text-orange-200 dark:hover:bg-orange-400/20 ' +
   'cursor-pointer select-none';
 
@@ -113,6 +113,45 @@ function parseSegments(props: CitationRenderProps['inlineContent']['props']): Pa
       snippet: props.snippet,
     },
   ];
+}
+
+/**
+ * A sealed (end-to-end encrypted) transcript's chips carry the segment number alone: the server
+ * never had the transcript. Their time, speaker and snippet come from the transcript this
+ * browser opens, numbered the same way (transcriptCache.parseTranscript).
+ */
+function useFilledSegments(callId: string, segs: ParsedSeg[]): ParsedSeg[] {
+  const needsTranscript = !!callId && segs.some(s => s.n > 0 && !s.timestamp);
+  const [lines, setLines] = useState<TranscriptLine[] | null>(null);
+  useEffect(() => {
+    if (!needsTranscript) return;
+    let cancelled = false;
+    fetchTranscriptCached(callId)
+      .then(t => {
+        if (!cancelled) setLines(parseTranscript(t));
+      })
+      .catch(() => {
+        /* the chip keeps its number; the hover card shows the load error */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [callId, needsTranscript]);
+  return useMemo(() => {
+    if (!needsTranscript || !lines) return segs;
+    return segs.map(s => {
+      if (s.timestamp) return s;
+      const line = lines.find(l => l.segment === s.n);
+      return line
+        ? {
+            ...s,
+            timestamp: line.timestamp ?? '',
+            speaker: line.speaker ?? '',
+            snippet: (line.text ?? '').slice(0, 300),
+          }
+        : s;
+    });
+  }, [segs, lines, needsTranscript]);
 }
 
 function initials(name: string): string {
@@ -293,7 +332,8 @@ function GroupHoverList({ callId, segs }: { callId: string; segs: ParsedSeg[] })
 
 const CitationRender = ({ inlineContent }: CitationRenderProps): React.ReactElement => {
   const { callId } = inlineContent.props;
-  const segs = parseSegments(inlineContent.props);
+  const parsed = useMemo(() => parseSegments(inlineContent.props), [inlineContent.props]);
+  const segs = useFilledSegments(callId, parsed);
   const first = segs[0]!;
   const isGroup = segs.length > 1;
 

@@ -41,7 +41,7 @@ import { calculateRecordingElapsedMs, formatElapsedTime } from '../../../utils/r
 import { useAudioPlayback } from '../../../components/ui/AudioPlayer/useAudioPlayback';
 import type { RecordingDetail } from '../../../services/Recording/recordingService';
 import type { MarkedMoment } from '../../../stores/recordingStore';
-import { parseMarkedItems, type MarkedItem } from '../../../components/CallTimeline/markedItems';
+import { useMarkedItems, type MarkedItem } from '../../../components/CallTimeline/markedItems';
 import {
   MARKER_NOUN,
   MarkerDot,
@@ -339,7 +339,7 @@ const LiveRecordingTimeline = ({
           style={{ left: `${progressPercent}%` }}
         >
           {!isPaused && <span className='absolute inset-0 animate-ping rounded-full bg-primary' />}
-          <span className='absolute inset-0 rounded-full border-2 border-background bg-primary shadow-sm' />
+          <span className='absolute inset-0 rounded-full border-2 border-background bg-primary shadow-xs' />
         </div>
       </div>
     </div>
@@ -401,7 +401,8 @@ const RecordedTimelineBar = ({
   // a moment after the recording ends, which the bar rides out rather than unmounting.
   const durationMs = playback.duration > 0 ? playback.duration * 1000 : (fallbackDurationMs ?? 0);
   // Markers are positioned as a fraction of the duration, so they wait for one.
-  const markedItems = durationMs > 0 ? parseMarkedItems(recording.markedItems) : [];
+  const allMarkedItems = useMarkedItems(recording.markedItems);
+  const markedItems = durationMs > 0 ? allMarkedItems : [];
   const markedTypes = new Set(markedItems.map(item => item.type));
   const elapsedMs = playback.currentTime * 1000;
   const progressPercent = durationMs > 0 ? Math.min((elapsedMs / durationMs) * 100, 100) : 0;
@@ -549,7 +550,7 @@ const RecordedTimelineBar = ({
           {playback.canSeek && (
             <>
               <span
-                className='absolute top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-background bg-foreground shadow-sm'
+                className='absolute top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-background bg-foreground shadow-xs'
                 style={{ left: `${progressPercent}%` }}
                 aria-hidden='true'
               />
@@ -630,7 +631,7 @@ const PlaybackSpeedControl = ({ rate, onChange }: PlaybackSpeedControlProps): Re
           className={cn(
             'rounded-full px-2.5 py-1 font-mono text-xs transition-colors',
             rate === speed.value
-              ? 'bg-card text-foreground shadow-sm'
+              ? 'bg-card text-foreground shadow-xs'
               : 'text-muted-foreground hover:text-foreground',
           )}
           data-track-category='RecordingDetailV2'

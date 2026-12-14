@@ -1,6 +1,7 @@
 import { apiInstance } from '../clients/apiClient';
 import type { CallEncryptionCredentials, SdlcCallLink } from '@xyne/shared';
 import { queryClient } from '../clients/queryClient';
+import { isTranscriptSealedError, recordingService } from '../Recording/recordingService';
 import { AxiosError } from 'axios';
 import {
   CallType,
@@ -214,7 +215,7 @@ export class CallService {
    * picker becomes a real Tag server-side, so the response is what to store.
    */
   async updateCallLabels(callId: string, labels: string[]): Promise<string[]> {
-    const response = await apiInstance.patch<{ success: true; labels: string[] }>(
+    const response = await apiInstance.post<{ success: true; labels: string[] }>(
       `/calls/${callId}/labels`,
       { labels },
     );
@@ -556,7 +557,7 @@ export class CallService {
   /** Set host controls for turning participant media off or allowing it again. */
   async setHostControls(callId: string, controls: Partial<HostControls>): Promise<HostControls> {
     try {
-      const response = await apiInstance.patch<{
+      const response = await apiInstance.post<{
         success: boolean;
         hostControls: HostControls;
       }>(`/calls/${callId}/host-controls`, controls);
@@ -687,6 +688,11 @@ export class CallService {
             ...(contentType !== undefined && { contentType }),
           };
         } catch (error) {
+          // A sealed (end-to-end encrypted) transcript is opened here, in this browser session.
+          if (isTranscriptSealedError(error)) {
+            const text = await recordingService.openSealedTranscript(callId);
+            return { data: text, contentType: 'text/plain; charset=utf-8' };
+          }
           if (error instanceof AxiosError && error.response?.data) {
             const errorData = error.response.data as unknown;
             if (isApiErrorResponse(errorData)) {
@@ -757,7 +763,7 @@ export class CallService {
    */
   async updateScheduledCall(callId: string, data: UpdateScheduleCallRequest): Promise<void> {
     try {
-      await apiInstance.patch(`/calls/${callId}`, data);
+      await apiInstance.post(`/calls/${callId}/update`, data);
     } catch (error) {
       if (error instanceof AxiosError && error.response?.data) {
         const errorData = error.response.data as unknown;
@@ -778,7 +784,7 @@ export class CallService {
    */
   async updateRecurringSeries(seriesId: string, data: UpdateRecurringSeriesRequest): Promise<void> {
     try {
-      await apiInstance.patch(`/calls/series/${seriesId}`, data);
+      await apiInstance.post(`/calls/series/${seriesId}/update`, data);
     } catch (error) {
       if (error instanceof AxiosError && error.response?.data) {
         const errorData = error.response.data as unknown;

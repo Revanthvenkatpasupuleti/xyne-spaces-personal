@@ -4,8 +4,17 @@
  */
 
 import { apiInstance } from '../clients/apiClient';
-import { AxiosResponse } from 'axios';
+import type { AxiosResponse } from 'axios';
+import { waitFor } from 'xstate';
+import {
+  decryptDownloadedFile,
+  FILE_ENCRYPTION_HEADER,
+  FILE_ENCRYPTION_HEADER_VALUE,
+  hasFileContainerMagic,
+} from '@xyne/shared';
+import { encryptionActor, getEncryptionState } from '../../machines/encryptionMachine';
 import type {
+  CallEncryptionCredentials,
   DefaultOutlet,
   GrantableEntityUserAccess,
   RecordingStatus,
@@ -29,6 +38,8 @@ export interface RecordingSession {
   channelId: string | null;
   notesCanvasId: string;
   startTime: number;
+  /** The call key, when the backend made this recording end-to-end encrypted. */
+  encryption: CallEncryptionCredentials | null;
 }
 
 export interface Recording {
@@ -233,6 +244,17 @@ export interface RecordingParticipantShare {
   channelId: string | null;
 }
 
+import { isTranscriptSealedError } from './sealedTranscriptError';
+
+export { isTranscriptSealedError };
+
+export class SealedTranscriptTranslationError extends Error {
+  constructor() {
+    super('Translation isn’t available for end-to-end encrypted transcripts.');
+    this.name = 'SealedTranscriptTranslationError';
+  }
+}
+
 export interface RecordingDetail extends Recording {
   /** Stringified JSON string[] — read it through getRecordingParticipantIds. */
   recordingParticipants?: string | null;
@@ -240,6 +262,8 @@ export interface RecordingDetail extends Recording {
   transcript: string | null;
   identifiedTranscript: string | null;
   hasIdentifiedTranscript: boolean;
+  /** The transcript is sealed: open it with recordingService.openSealedTranscript. */
+  transcriptSealed?: boolean;
   aiSummary: string | null;
   aiSummaryFormat?: 'markdown' | 'html';
   conversationId: string | null;
@@ -301,6 +325,7 @@ interface InitiateCallResponse {
   channelId: string | null;
   notesCanvasId: string;
   conversationId?: string;
+  encryption?: CallEncryptionCredentials;
 }
 
 interface RecordingsResponse {
@@ -350,6 +375,9 @@ class RecordingService {
         // headless call-end auto-generation can honour a 'thinking' default;
         // the server can't read localStorage itself.
         summaryModelPreference: getSummaryModelPreference(),
+        // This recorder joins with the call key, so the backend may make the recording
+        // end-to-end encrypted (older clients without this stay unencrypted).
+        supportsEncryption: true,
         ...(params?.conversationId && { conversationId: params.conversationId }),
         ...(params?.channelId && { channelId: params.channelId }),
       },
@@ -366,6 +394,7 @@ class RecordingService {
       channelId: data.channelId,
       notesCanvasId: data.notesCanvasId,
       startTime: Date.now(),
+      encryption: data.encryption ?? null,
     };
   }
 
@@ -423,7 +452,7 @@ class RecordingService {
   }
 
   async updateRecording(callId: string, update: RecordingUpdate): Promise<void> {
-    await apiInstance.patch(`/calls/recordings/${callId}`, update);
+    await apiInstance.post(`/calls/recordings/${callId}/update`, update);
   }
 
   async regenerateSummary(
@@ -439,11 +468,59 @@ class RecordingService {
     return response.data;
   }
 
-  /** Translate a call's transcript into the requested language. */
+  /**
+   * Translate a call's transcript into the requested language. A sealed (end-to-end encrypted)
+   * transcript answers 409 TRANSCRIPT_SEALED: its original is opened here, in this browser
+   * session; it has no translations, since the server cannot read it.
+   */
   async translateTranscript(callId: string, language: string): Promise<TranscriptTranslation> {
-    const response: AxiosResponse<{ success: true } & TranscriptTranslation> =
-      await apiInstance.post(`/calls/${callId}/translate-transcript`, { language });
-    return response.data;
+    try {
+      const response: AxiosResponse<{ success: true } & TranscriptTranslation> =
+        await apiInstance.post(`/calls/${callId}/translate-transcript`, { language });
+      return response.data;
+    } catch (err) {
+      if (!isTranscriptSealedError(err)) throw err;
+      if (language !== ORIGINAL_TRANSCRIPT_LANGUAGE) throw new SealedTranscriptTranslationError();
+      return { status: 'ready', text: await this.openSealedTranscript(callId) };
+    }
+  }
+
+  /**
+   * A call's sealed transcript as text (`[mm:ss] Speaker: text` lines), downloaded like any
+   * encrypted file: the encryption service re-encrypts it for this session's transit key and only
+   * this tab decrypts it (never the server). The agent's object is JSON; its `formatted` is the text.
+   */
+  async openSealedTranscript(callId: string): Promise<string> {
+    // The transcript can be asked for before the transit key registration finishes.
+    await waitFor(encryptionActor, s => s.matches('ready'), { timeout: 10_000 });
+    const { keyring } = getEncryptionState();
+    if (!keyring) throw new Error('Transit keys are not ready to open this transcript');
+    const response: AxiosResponse<ArrayBuffer> = await apiInstance.get(
+      `/calls/${callId}/sealed-transcript`,
+      {
+        responseType: 'arraybuffer',
+        // Asked for whatever the file-encryption switches: a sealed transcript only comes encrypted.
+        headers: { [FILE_ENCRYPTION_HEADER]: FILE_ENCRYPTION_HEADER_VALUE },
+      },
+    );
+    const bytes = new Uint8Array(response.data);
+    // The file interceptor decrypts the transit container; decrypt here if it left it.
+    const plain = hasFileContainerMagic(bytes)
+      ? await decryptDownloadedFile(bytes, keyring)
+      : bytes;
+    let formatted: unknown;
+    try {
+      formatted = (JSON.parse(new TextDecoder().decode(plain)) as { formatted?: unknown } | null)
+        ?.formatted;
+    } catch {
+      // Never the content: it is the transcript.
+      throw new Error('Sealed transcript could not be read');
+    }
+    const text = typeof formatted === 'string' ? formatted : '';
+    // Counts only: the text never leaves this tab.
+    // eslint-disable-next-line no-console -- the e2ee trace's browser hop (counts only, never text)
+    console.info('[e2ee] transcript opened in this browser', { callId, chars: text.length });
+    return text;
   }
 
   /**
@@ -684,7 +761,7 @@ class RecordingService {
    * Delete a recording
    */
   async deleteRecording(callId: string): Promise<void> {
-    await apiInstance.delete(`/calls/recordings/${callId}`);
+    await apiInstance.post(`/calls/recordings/${callId}/delete`);
   }
 
   /**
@@ -741,12 +818,12 @@ class RecordingService {
 
   /** Rename a recording (starter-only). */
   async renameCallRecording(callId: string, recordingId: string, name: string): Promise<void> {
-    await apiInstance.patch(`/calls/${callId}/recordings/${recordingId}`, { name });
+    await apiInstance.post(`/calls/${callId}/recordings/${recordingId}/update`, { name });
   }
 
   /** Soft-delete a recording (starter-only). */
   async deleteCallRecording(callId: string, recordingId: string): Promise<void> {
-    await apiInstance.delete(`/calls/${callId}/recordings/${recordingId}`);
+    await apiInstance.post(`/calls/${callId}/recordings/${recordingId}/delete`);
   }
 
   /** Download a specific recording's file blob. */

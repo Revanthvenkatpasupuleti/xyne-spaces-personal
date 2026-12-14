@@ -90,7 +90,6 @@ export interface HoverActionsToolbarProps {
   reactionsMd?: string | null;
   onReplyInThread?: (e?: React.MouseEvent) => void;
   showSubscription?: boolean;
-  onCreateTicket?: () => void;
   onCreateSubTicket?: () => void;
   onEditMessage?: () => void;
   onDeleteMessage?: () => void;
@@ -121,6 +120,8 @@ export interface HoverActionsToolbarProps {
   onRunShortcut?: (shortcut: AppShortcutWithApp) => void;
   /** Called when user clicks “Show all shortcuts” */
   onShowAllShortcuts?: () => void;
+  /** 'continuation' rows (no avatar) start with text, so the bar lifts clear of it. */
+  placement?: 'default' | 'continuation';
   /**
    * 'bar', the default: the floating bar over a hovered row. 'footer': a card's own
    * footer — React and More in line, everything else inside More — for a discussion
@@ -150,7 +151,6 @@ export const HoverActionsToolbar: React.FC<HoverActionsToolbarProps> = ({
   reactionsMd,
   onReplyInThread,
   showSubscription,
-  onCreateTicket,
   onCreateSubTicket,
   onEditMessage,
   onDeleteMessage,
@@ -176,6 +176,7 @@ export const HoverActionsToolbar: React.FC<HoverActionsToolbarProps> = ({
   messageShortcuts,
   onRunShortcut,
   onShowAllShortcuts,
+  placement = 'default',
   layout = 'bar',
   barDrag,
 }) => {
@@ -222,7 +223,6 @@ export const HoverActionsToolbar: React.FC<HoverActionsToolbarProps> = ({
 
   // In the footer these live in More rather than on the bar.
   const showAskAI = !!onAskAI;
-  const showCreateTicket = !!onCreateTicket && canCreateTicket && !isChannelArchived;
   const showCreateSubTicket = !!onCreateSubTicket && canCreateTicket;
   const showCall = !!onInitiateCall && messageId === initialMessageId && !isChannelArchived;
   const showRecording = !!onStartRecording && messageId === initialMessageId && !isChannelArchived;
@@ -270,20 +270,6 @@ export const HoverActionsToolbar: React.FC<HoverActionsToolbarProps> = ({
       testId: 'hover-action-start-recording',
       trackName: 'START_RECORDING_FROM_MESSAGE',
       trackMetadata: actionTrackMetadata,
-    };
-  }
-  if (showCreateTicket && onCreateTicket) {
-    actions.createTicket = {
-      label: 'Create ticket',
-      icon: MESSAGE_BAR_ICONS.createTicket,
-      onSelect: onCreateTicket,
-      testId: 'hover-action-create-ticket',
-      trackName: 'CREATE_TICKET_FROM_MESSAGE',
-      trackMetadata: JSON.stringify({
-        messageId,
-        ...(conversationId !== undefined && { conversationId }),
-        source: 'chat_message',
-      }),
     };
   }
   if (showCreateSubTicket && onCreateSubTicket) {
@@ -498,7 +484,7 @@ export const HoverActionsToolbar: React.FC<HoverActionsToolbarProps> = ({
             {barDrag && (
               <DragableSixDots
                 aria-hidden
-                className='size-3.5 shrink-0 opacity-0 transition-opacity duration-150 ease-out [@media(hover:hover)_and_(pointer:fine)]:group-data-[highlighted]/row:opacity-40'
+                className='size-3.5 shrink-0 opacity-0 transition-opacity duration-150 ease-out [@media(hover:hover)_and_(pointer:fine)]:group-data-highlighted/row:opacity-40'
               />
             )}
           </span>
@@ -533,7 +519,7 @@ export const HoverActionsToolbar: React.FC<HoverActionsToolbarProps> = ({
       sideOffset={8}
       collisionPadding={16}
       avoidCollisions={true}
-      className='z-[60] bg-popover rounded-lg shadow-md p-0'
+      className='z-60 bg-popover rounded-lg shadow-md p-0'
     >
       <div className='w-[320px]'>
         <FrequentEmojiRow onSelect={applyReaction} messageId={messageId} />
@@ -560,7 +546,7 @@ export const HoverActionsToolbar: React.FC<HoverActionsToolbarProps> = ({
       className={
         compact
           ? 'flex items-center gap-0.5'
-          : 'absolute -top-7 right-4 z-50 p-1 flex max-w-[calc(100%-2rem)] flex-wrap items-center justify-end gap-1 rounded-lg border border-transparent'
+          : `absolute ${placement === 'continuation' ? '-top-7' : '-top-4'} right-4 z-50 p-1 flex max-w-[calc(100%-2rem)] flex-wrap items-center justify-end gap-1 rounded-lg border border-transparent`
       }
     >
       {!compact && (
@@ -574,7 +560,7 @@ export const HoverActionsToolbar: React.FC<HoverActionsToolbarProps> = ({
         <span
           data-bar-gap=''
           aria-hidden
-          className='pointer-events-none absolute left-0 top-1 size-7 rounded-md border-[1.5px] border-dashed border-foreground/15 bg-foreground/[0.02] opacity-0'
+          className='pointer-events-none absolute left-0 top-1 size-7 rounded-md border-[1.5px] border-dashed border-foreground/15 bg-foreground/2 opacity-0'
         />
       )}
 
@@ -604,7 +590,7 @@ export const HoverActionsToolbar: React.FC<HoverActionsToolbarProps> = ({
               className={
                 compact
                   ? 'size-7 rounded-md text-muted-foreground hover:text-foreground'
-                  : 'size-7 text-muted-foreground data-[drop-target]:scale-110 data-[drop-target]:bg-accent data-[drop-target]:text-foreground'
+                  : 'size-7 text-muted-foreground data-drop-target:scale-110 data-drop-target:bg-accent data-drop-target:text-foreground'
               }
               title='More actions'
               aria-label='More actions'

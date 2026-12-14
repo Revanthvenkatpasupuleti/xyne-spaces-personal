@@ -1,18 +1,47 @@
+import type { FieldFacts } from '@xyne/spec';
 import { config } from '@/config/env';
 import type {
   ClientEncryptionConfig,
+  ComposeInput,
+  ComposeItemResult,
+  DeriveFactsInput,
   EncryptBatchItem,
   EncryptedFieldConfig,
   EncryptionProvider,
+  FileChunksResult,
+  GenerateKeyInput,
   GenerateStorageKeyInput,
+  OpenFileChunksInput,
+  OpenPlaintextFileChunksInput,
   ProvisionEntityInput,
   ProvisionEntityResult,
+  SealEventInput,
+  SealFileChunksInput,
   StorageObjectKey,
   TransformRequestInput,
   TransformRequestResult,
   TransitCaller,
   TransitEncryptResult,
+  TransitKeyOwner,
   TransitServerKeys,
+  WrappedKey,
+  YSweetDocKey,
+  SealYSweetDocKeyInput,
+  CallStorageKey,
+  RecordingStorageKey,
+  SealCallStorageKeyInput,
+  SealRecordingStorageKeyInput,
+  OpenClawUserEnvelopeInput,
+  OpenClawUserEnvelopeResult,
+  OpenCanvasContentKeyResult,
+  OpenCanvasContentKeyInput,
+  GrantCanvasKeyToIngressInput,
+  CanvasProxyGrant,
+  ApplyCanvasMarkdownInput,
+  BuildCanvasReplyInput,
+  SealedCanvasReply,
+  EncryptCanvasUpdateInput,
+  EncryptCanvasUpdateResult,
 } from './types';
 
 function unsupported(operation: string): never {
@@ -36,22 +65,23 @@ const provider: EncryptionProvider = {
     return unsupported('getEncryptedFieldsConfig');
   },
 
-  async getClientEncryptedMutators(): Promise<string[]> {
-    if (!config.enc.apiClientEncryptionEnabled) return [];
-    return unsupported('getClientEncryptedMutators');
-  },
-
   async getTransitServerKeys(): Promise<TransitServerKeys> {
     return unsupported('getTransitServerKeys');
   },
 
-  async registerTransitClientKey(_sessionId: string, _clientKey: string): Promise<TransitServerKeys> {
+  async registerTransitClientKey(_owner: TransitKeyOwner, _clientKey: string): Promise<TransitServerKeys> {
     return unsupported('registerTransitClientKey');
   },
 
-  async transitClientKey(_sessionId: string): Promise<string | undefined> {
+  async transitClientKey(_owner: TransitKeyOwner): Promise<string | undefined> {
     if (!config.enc.clientEncryptionEnabled && !config.enc.apiClientEncryptionEnabled) return undefined;
     return unsupported('transitClientKey');
+  },
+
+  async deleteTransitClientKeys(ids: { workspaceAccessIds: string[]; sessionIds: string[] }): Promise<void> {
+    if (!config.enc.clientEncryptionEnabled && !config.enc.apiClientEncryptionEnabled) return;
+    if (ids.workspaceAccessIds.length === 0 && ids.sessionIds.length === 0) return;
+    return unsupported('deleteTransitClientKeys');
   },
 
   async encryptBatch(items: EncryptBatchItem[]): Promise<string[]> {
@@ -79,9 +109,21 @@ const provider: EncryptionProvider = {
     return unsupported('transformRequest');
   },
 
+  async deriveFacts(_input: DeriveFactsInput): Promise<FieldFacts[]> {
+    return unsupported('deriveFacts');
+  },
+
+  async compose(_input: ComposeInput): Promise<ComposeItemResult[]> {
+    return unsupported('compose');
+  },
+
   async transformResponse<T>(body: T, _caller: TransitCaller): Promise<TransitEncryptResult<T>> {
     if (!config.enc.apiClientEncryptionEnabled) return { body };
     return unsupported('transformResponse');
+  },
+
+  async openClawUserEnvelope(_input: OpenClawUserEnvelopeInput): Promise<OpenClawUserEnvelopeResult> {
+    return unsupported('openClawUserEnvelope');
   },
 
   async initializeOrg(_orgId: string): Promise<void> {
@@ -115,9 +157,63 @@ const provider: EncryptionProvider = {
     return unsupported('unwrapStorageKeys');
   },
 
+  async sealYSweetDocKey(_input: SealYSweetDocKeyInput): Promise<YSweetDocKey> {
+    return unsupported('sealYSweetDocKey');
+  },
+
+  async sealCallStorageKey(_input: SealCallStorageKeyInput): Promise<CallStorageKey> {
+    return unsupported('sealCallStorageKey');
+  },
+
+  async sealRecordingStorageKey(_input: SealRecordingStorageKeyInput): Promise<RecordingStorageKey> {
+    return unsupported('sealRecordingStorageKey');
+  },
+
+
+  async sealEvent(_input: SealEventInput): Promise<{ sealed: string }> {
+    return unsupported('sealEvent');
+  },
+  async sealFileChunks(_input: SealFileChunksInput): Promise<FileChunksResult> {
+    return unsupported('sealFileChunks');
+  },
+
+  async openFileChunksForTransit(_input: OpenFileChunksInput): Promise<FileChunksResult> {
+    return unsupported('openFileChunksForTransit');
+  },
+
+  async decryptFileChunks(_input: OpenPlaintextFileChunksInput): Promise<FileChunksResult> {
+    return unsupported('decryptFileChunks');
+  },
+
+
+  async generateKey(_input: GenerateKeyInput): Promise<WrappedKey> {
+    return unsupported('generateKey');
+  },
+
+  async openCanvasContentKey(_input: OpenCanvasContentKeyInput): Promise<OpenCanvasContentKeyResult> {
+    if (!config.ysweet.contentEncryption) return { wrappedKey: null };
+    return unsupported('openCanvasContentKey');
+  },
+
+  async grantCanvasKeyToIngress(_input: GrantCanvasKeyToIngressInput): Promise<CanvasProxyGrant | null> {
+    return unsupported('grantCanvasKeyToIngress');
+  },
+
+  async buildCanvasReply(_input: BuildCanvasReplyInput): Promise<Omit<SealedCanvasReply, 'rawSummary'>> {
+    return unsupported('buildCanvasReply');
+  },
+
+  async applyCanvasMarkdown(_input: ApplyCanvasMarkdownInput): Promise<{ update: string }> {
+    return unsupported('applyCanvasMarkdown');
+  },
+
+  async encryptCanvasUpdate(_input: EncryptCanvasUpdateInput): Promise<EncryptCanvasUpdateResult> {
+    if (!config.ysweet.contentEncryption) return { encrypted: false };
+    return unsupported('encryptCanvasUpdate');
+  },
 
   async getTransitClientManifest(
-    _params: { tag: string; environment: string } & TransitCaller,
+    _params: { tag: string } & TransitCaller,
   ): Promise<{ clientManifest: string } | null> {
     if (!config.enc.apiClientEncryptionEnabled) return null;
     return unsupported('getTransitClientManifest');

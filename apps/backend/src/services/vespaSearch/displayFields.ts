@@ -1,9 +1,10 @@
 import { AttachmentEntityType, ChannelScopeType } from '@xyne/shared';
+import { derive } from '@xyne/spec';
 import { db } from '@/database/client';
+import { readFacts } from '@/database/readFacts';
+import { findFormEntityValues } from '@/database/repositories/formEntityValueRepository';
 import { resolveFieldDefinitionsByIds } from '@/utils/fieldDefinition';
 import { chunkPlainText, extractPlainTextFromHtml } from '@/utils/contentUtils';
-import { getFlowJsonContentForNotification } from '@/utils/flowJson';
-import { extractLinksFromContent } from '@/utils/urlUtils';
 import { buildFormFields, type TicketDynamicFieldValue } from '@/zero/vespa-injection/core/form-fields';
 import { SubApp } from '@/vespa/src/types';
 
@@ -16,6 +17,11 @@ import { SubApp } from '@/vespa/src/types';
  * Each loader takes the hits' own fields (docId plus the plaintext ids the summary returns, e.g. channelId, subApp)
  * and returns docId -> { field: value }, computed as the mapper computes it (file:line of the mapper in each comment).
  * Schemas with no Postgres source (memory, sam_transcript, chat_attachment, mail_attachment, sdlc_*) have no loader.
+ *
+ * Sealed columns (message content, ticket description, attachment names, canvas and call titles, call AI summaries, RCA
+ * summaries) come back as the UnreadableString `db` reads: they are passed on as they are (never highlighted or
+ * reshaped here), and the search answer's contract opens them for the caller (packages/spec/src/contract/api/vespa-search).
+ * Facts stand in where the mapper read the text (a message's links, an empty call title).
  */
 
 export type DisplayFields = Record<string, unknown>;
@@ -59,21 +65,48 @@ async function threadSenders(conversationIds: string[]): Promise<Map<string, str
   return out;
 }
 
+/** Rows grouped by their workspace: facts are read per workspace (its keys). */
+function byWorkspace<T extends { workspaceId: string }>(rows: T[]): Map<string, T[]> {
+  const out = new Map<string, T[]>();
+  for (const row of rows) out.set(row.workspaceId, [...(out.get(row.workspaceId) ?? []), row]);
+  return out;
+}
+
 /** Ticket form fields (loadTicketFormFields, mapper.ts:64), for many tickets at once. */
 async function ticketFormFields(ticketIds: string[]): Promise<Map<string, ReturnType<typeof buildFormFields>>> {
   const out = new Map<string, ReturnType<typeof buildFormFields>>();
   if (ticketIds.length === 0) return out;
-  const values = await db.formEntityValues.findMany({
+  const values = await findFormEntityValues(db, {
     where: { entityId: { in: ticketIds }, entityType: 'TICKET' },
-    select: { entityId: true, fieldId: true, actualFieldValue: true },
   });
   const definitions = await resolveFieldDefinitionsByIds(db, ids(values.map((v) => v.fieldId)));
   const fieldTypeByFieldId = new Map([...definitions].map(([fieldId, d]) => [fieldId, d.fieldType]));
   const byTicket = new Map<string, TicketDynamicFieldValue[]>();
-  for (const { entityId, fieldId, actualFieldValue } of values) {
-    byTicket.set(entityId, [...(byTicket.get(entityId) ?? []), { fieldId, actualFieldValue } as TicketDynamicFieldValue]);
+  for (const value of values) {
+    const entry: TicketDynamicFieldValue = { fieldId: value.fieldId, value: value.value };
+    byTicket.set(value.entityId, [...(byTicket.get(value.entityId) ?? []), entry]);
   }
   for (const id of ticketIds) out.set(id, buildFormFields(byTicket.get(id) ?? [], fieldTypeByFieldId));
+  return out;
+}
+
+/** messageId -> the URLs in its content (the allUrls fact, as extractLinksFromContent found them for the mapper). */
+async function messageLinks(messages: { messageId: string; workspaceId: string; content: unknown }[]): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
+  await Promise.all([...byWorkspace(messages)].map(async ([workspaceId, rows]) => {
+    const facts = await readFacts('Message', rows, { content: { allUrls: derive.allUrls } }, workspaceId);
+    rows.forEach((row, index) => out.set(row.messageId, facts[index].content?.allUrls ?? []));
+  }));
+  return out;
+}
+
+/** callId -> whether its title is empty or absent (the mapper's `title?.trim()` fallback test). */
+async function emptyCallTitles(calls: { id: string; workspaceId: string; title: unknown }[]): Promise<Map<string, boolean>> {
+  const out = new Map<string, boolean>();
+  await Promise.all([...byWorkspace(calls)].map(async ([workspaceId, rows]) => {
+    const facts = await readFacts('Call', rows, { title: { textIsEmpty: derive.textIsEmpty } }, workspaceId);
+    rows.forEach((row, index) => out.set(row.id, facts[index].title?.textIsEmpty ?? true));
+  }));
   return out;
 }
 
@@ -82,23 +115,25 @@ const loaders: Record<string, Loader> = {
   chat_message: async (hits) => {
     const messages = await db.message.findMany({
       where: { messageId: { in: ids(hits.map((h) => h.docId)) } },
-      select: { messageId: true, conversationId: true, senderId: true, content: true },
+      select: { messageId: true, conversationId: true, senderId: true, content: true, workspaceId: true },
     });
-    const [senders, threads, channelNames] = await Promise.all([
+    const [senders, threads, channelNames, links] = await Promise.all([
       db.user.findMany({ where: { id: { in: ids(messages.map((m) => m.senderId)) } }, select: { id: true, name: true } }),
       threadSenders(ids(messages.map((m) => m.conversationId))),
       resolvedChannelNames(ids(hits.map((h) => h.channelId))),
+      messageLinks(messages),
     ]);
     const senderName = new Map(senders.map((u) => [u.id, u.name]));
     const channelOf = new Map(hits.map((h) => [String(h.docId), h.channelId as string | undefined]));
     return new Map(messages.map((m) => {
-      const content = m.content || '';
       const channelId = channelOf.get(m.messageId);
       return [m.messageId, {
-        text: getFlowJsonContentForNotification(content) || extractPlainTextFromHtml(content) || '',
+        // The sealed content as stored (the mapper indexed its plain text, which the backend cannot build: the
+        // client reads it from the opened value).
+        text: m.content,
         username: senderName.get(m.senderId) || '',
         threadSenders: threads.get(m.conversationId) ?? [],
-        links: extractLinksFromContent(content),
+        links: links.get(m.messageId) ?? [],
         ...(channelId && channelNames.has(channelId) ? { messageChannelName: channelNames.get(channelId) } : {}),
       }];
     }));
@@ -167,7 +202,7 @@ const loaders: Record<string, Loader> = {
     for (const a of attachments) {
       const channelId = a.conversationId ? channelOfConversation.get(a.conversationId) : undefined;
       out.set(a.id, {
-        fileName: a.originalFilename || 'Untitled File',
+        fileName: a.originalFilename,
         description: `File uploaded in ${(channelId && channelNames.get(channelId)) || 'Unknown Channel'}`,
         urlInternal: a.url,
         urlOriginal: a.url,
@@ -175,20 +210,20 @@ const loaders: Record<string, Loader> = {
     }
     for (const c of canvases) {   // mapCanvas (mapper.ts:937)
       out.set(c.id, {
-        fileName: c.title || 'Untitled Canvas',
+        fileName: c.title ?? 'Untitled Canvas',
         description: `Canvas document in ${(c.channelId && channelNames.get(c.channelId)) || 'Unknown Channel'}`,
         urlInternal: '', urlOriginal: '',
       });
     }
     for (const c of calls) {      // mapTranscript (mapper.ts:1017)
-      out.set(c.id, { fileName: c.title || 'Transcript', description: c.aiSummary || '', urlInternal: c.transcript || '', urlOriginal: c.transcript || '' });
+      out.set(c.id, { fileName: c.title ?? 'Transcript', description: c.aiSummary ?? '', urlInternal: c.transcript || '', urlOriginal: c.transcript || '' });
     }
     const ticketTitle = new Map(rcaTickets.map((t) => [t.id, t.title]));
     for (const r of rcas) {       // mapRCA (mapper.ts:1208); getRCAById adds the ticket's title
       const name = ticketTitle.get(r.ticketId) || r.ticketId;
       out.set(r.id, {
         fileName: `RCA-${name}`,
-        description: r.summary || `Root Cause Analysis for ticket ${name}`,
+        description: r.summary ?? `Root Cause Analysis for ticket ${name}`,
         urlInternal: `/rca/${r.id}`, urlOriginal: `/rca/${r.id}`,
       });
     }
@@ -261,14 +296,15 @@ const loaders: Record<string, Loader> = {
   call: async (hits) => {
     const calls = await db.call.findMany({
       where: { id: { in: ids(hits.map((h) => h.docId)) } },
-      select: { id: true, title: true, roomLink: true, channelId: true },
+      select: { id: true, title: true, roomLink: true, channelId: true, workspaceId: true },
     });
     const participants = calls.length
       ? await db.callParticipant.findMany({ where: { callId: { in: calls.map((c) => c.id) } }, select: { callId: true, userId: true, displayName: true, isExternal: true } })
       : [];
-    const [users, channelNames] = await Promise.all([
+    const [users, channelNames, emptyTitle] = await Promise.all([
       db.user.findMany({ where: { id: { in: ids(participants.filter((p) => !p.isExternal).map((p) => p.userId)) } }, select: { id: true, name: true, email: true } }),
       rawChannelNames(ids(calls.map((c) => c.channelId))),
+      emptyCallTitles(calls),
     ]);
     const userById = new Map(users.map((u) => [u.id, u]));
     return new Map(calls.map((c) => {
@@ -278,11 +314,13 @@ const loaders: Record<string, Loader> = {
       const channelName = c.channelId ? channelNames.get(c.channelId) : undefined;
       return [c.id, {
         roomLink: c.roomLink || '',
-        title: c.title || '',
+        title: c.title ?? '',
         channelName: channelName || '',
         participantNames,
         participantEmails,
-        displayTitle: c.title?.trim() || channelName?.trim() || participantNames.filter(Boolean).slice(0, 2).join(', ')
+        // The sealed title as stored (not trimmed: the client shows the opened value) when it has text.
+        displayTitle: (c.title && !emptyTitle.get(c.id) ? c.title : null) || channelName?.trim()
+          || participantNames.filter(Boolean).slice(0, 2).join(', ')
           || participantEmails.filter(Boolean).slice(0, 2).join(', ') || '',
       }];
     }));

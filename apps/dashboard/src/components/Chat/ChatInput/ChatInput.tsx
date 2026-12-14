@@ -58,6 +58,7 @@ import type { FocusPosition } from '@tiptap/react';
 import type { MentionResult } from '@xyne/shared';
 import { getSlashCommandArtifactDefinition } from '@xyne/shared';
 import { sendMessage, type ConversationRef, type PendingAttachment } from '@xyne/shared/messages';
+import { agentRunApproval } from '../../../services/claw/clawAgentApproval';
 import { useCanCreateTicket } from '../../../hooks/usePermissions';
 import { mutators } from '../../../zero/mutators';
 import {
@@ -92,7 +93,6 @@ import { ShortcutPickerModal } from '../../Apps/ShortcutPickerModal/ShortcutPick
 import { Tooltip } from '../../ui/Tooltip/Tooltip';
 import type { CommandItem } from '../../ui/Selectors/Selectors.types';
 import { setThreadLastRead } from '../../../machines/stateMachine';
-import { BlockNoteEditor } from '@blocknote/core';
 import { sanitizeHtmlString } from '../../../utils/sanitizer';
 import type { TwinEditSession } from '../TwinReplyDraft/twinReplyDraftApi';
 import {
@@ -109,10 +109,14 @@ import { ShortcutHint } from '../../ui/ShortcutHint';
 import { Heading } from '@xyne/icons';
 import { useUserPreference } from '../../../machines/userPreferencesMachine';
 import { RelatedContextStrip } from './RelatedContextStrip';
-import { RelatedContextDialog } from './RelatedContextDialog';
+import { lazyComponent } from '../../../utils/lazyComponent';
 import { openSearchResult } from '../../../utils/searchNavigation';
 import { isElectronApp } from '../../../utils/electronApp';
 import type { RelatedItem } from '../../../types/search';
+
+const RelatedContextDialog = lazyComponent(async () => ({
+  default: (await import('./RelatedContextDialog')).RelatedContextDialog,
+}));
 
 const CHAT_MESSAGE_SENT_EVENT = 'xyne:chat-message-sent';
 
@@ -809,23 +813,26 @@ const ChatInputInner = forwardRef<InputBoxHandle, ChatInputProps>(
 
     const handleCreateCanvasFromComposer = useCallback(
       (initialContent?: string): void => {
-        try {
-          const sanitizedContent = sanitizeHtmlString(initialContent ?? '');
-          const blocks = BlockNoteEditor.create().tryParseHTMLToBlocks(sanitizedContent);
+        void (async (): Promise<void> => {
+          try {
+            const sanitizedContent = sanitizeHtmlString(initialContent ?? '');
+            const { BlockNoteEditor } = await import('@blocknote/core');
+            const blocks = BlockNoteEditor.create().tryParseHTMLToBlocks(sanitizedContent);
 
-          void navigate('/chat/canvas/new', {
-            state: {
-              mode: 'create-message',
-              initialContent: blocks,
-              channelId,
-              ...(conversationId ? { conversationId } : {}),
-            },
-          });
-        } catch {
-          toast.error('Error', {
-            description: 'Failed to convert the message to canvas format. Please try again.',
-          });
-        }
+            void navigate('/chat/canvas/new', {
+              state: {
+                mode: 'create-message',
+                initialContent: blocks,
+                channelId,
+                ...(conversationId ? { conversationId } : {}),
+              },
+            });
+          } catch {
+            toast.error('Error', {
+              description: 'Failed to convert the message to canvas format. Please try again.',
+            });
+          }
+        })();
       },
       [channelId, conversationId, navigate],
     );
@@ -893,7 +900,7 @@ const ChatInputInner = forwardRef<InputBoxHandle, ChatInputProps>(
     );
 
     const handleSendMessage = useCallback(
-      (_plainText: string, html: string, files: File[]): void => {
+      async (_plainText: string, html: string, files: File[]): Promise<void> => {
         if (twinEdit) {
           if (isOffline) {
             toast.warning("You're offline", {
@@ -1079,6 +1086,7 @@ const ChatInputInner = forwardRef<InputBoxHandle, ChatInputProps>(
           const result = zero.mutate(
             mutators.messages.update({
               messageId,
+              // For a forward, only its new optional text: the server rebuilds the forward around it.
               content: processedHtml,
             }),
           );
@@ -1129,12 +1137,19 @@ const ChatInputInner = forwardRef<InputBoxHandle, ChatInputProps>(
               ...(a.width !== null && { width: a.width }),
               ...(a.height !== null && { height: a.height }),
             }));
+            // A message that reaches a Claw agent starts its run: this browser approves it, for
+            // this thread and this message (clawAgentApproval.ts).
+            const clawRunApproval = await agentRunApproval(
+              zero as Parameters<typeof agentRunApproval>[0],
+              { html: processedHtml, channelId, conversationId, messageId: newMessageId },
+            );
             sendMessage(zero as Parameters<typeof sendMessage>[0], threadRef, {
               content: processedHtml,
               type: MessageType.USER,
               messageId: newMessageId,
               timestamp: messageCreatedAt,
               alsoSendToChannel,
+              ...(clawRunApproval && { clawRunApproval }),
               ...(replyAttachments.length > 0 && { attachments: replyAttachments }),
             });
             saveDraft(lookupId, '', '');
@@ -1202,12 +1217,22 @@ const ChatInputInner = forwardRef<InputBoxHandle, ChatInputProps>(
               ...(a.width !== null && { width: a.width }),
               ...(a.height !== null && { height: a.height }),
             }));
+            const clawRunApproval = await agentRunApproval(
+              zero as Parameters<typeof agentRunApproval>[0],
+              {
+                html: processedHtml,
+                channelId,
+                conversationId: newConversationId,
+                messageId: newMessageId,
+              },
+            );
             sendMessage(zero as Parameters<typeof sendMessage>[0], channelRef, {
               content: processedHtml,
               type: MessageType.USER,
               conversationId: newConversationId,
               messageId: newMessageId,
               timestamp: messageCreatedAt,
+              ...(clawRunApproval && { clawRunApproval }),
               ...(pendingAttachments.length > 0 && { attachments: pendingAttachments }),
               ...(entityLinkScope && {
                 entityLinkContext: {
@@ -1350,7 +1375,7 @@ const ChatInputInner = forwardRef<InputBoxHandle, ChatInputProps>(
               id,
               channelId,
               ...(conversationId ? { conversationId } : {}),
-              content: processedHtml,
+              content: processedHtml.trim(),
               scheduledFor,
               timestamp: now,
             }),
@@ -1423,7 +1448,7 @@ const ChatInputInner = forwardRef<InputBoxHandle, ChatInputProps>(
           >
             <Heading className='h-4 w-4 shrink-0' />
             <span
-              className={`grid transition-[grid-template-columns] duration-[260ms] ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none ${
+              className={`grid transition-[grid-template-columns] duration-260 motion-reduce:transition-none ${
                 titleOffered ? 'grid-cols-[1fr]' : 'grid-cols-[0fr]'
               }`}
             >
@@ -1487,7 +1512,7 @@ const ChatInputInner = forwardRef<InputBoxHandle, ChatInputProps>(
             )}
             {bannerScheduledFor !== null && (
               <div className='mx-3 mb-2 mt-2 flex items-center gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-sm text-foreground animate-in slide-in-from-bottom-2 duration-200'>
-                <Clock size={14} className='flex-shrink-0 text-muted-foreground' />
+                <Clock size={14} className='shrink-0 text-muted-foreground' />
                 <span className='min-w-0'>
                   Your message will be sent at {format(new Date(bannerScheduledFor), 'h:mm a')} on{' '}
                   {format(new Date(bannerScheduledFor), 'MMM d')}.{' '}
@@ -1552,7 +1577,7 @@ const ChatInputInner = forwardRef<InputBoxHandle, ChatInputProps>(
                     <div
                       ref={titleRowRef}
                       inert={!titleShown}
-                      className={`grid transition-[grid-template-rows,margin] duration-200 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none ${
+                      className={`grid transition-[grid-template-rows,margin] duration-200 motion-reduce:transition-none ${
                         titleShown ? '-mb-2 grid-rows-[1fr]' : 'grid-rows-[0fr]'
                       }`}
                     >
@@ -1596,9 +1621,9 @@ const ChatInputInner = forwardRef<InputBoxHandle, ChatInputProps>(
                           aria-label='Discussion title'
                           data-track-category='CHAT_INPUT'
                           data-track-name='DISCUSSION_TITLE'
-                          className={`w-full bg-transparent px-3 pb-0.5 pt-2.5 text-[14px] font-semibold text-foreground outline-none placeholder:font-medium placeholder:text-muted-foreground/70 transition-[opacity,transform,filter] duration-200 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none ${
+                          className={`w-full bg-transparent px-3 pb-0.5 pt-2.5 text-[14px] font-semibold text-foreground outline-hidden placeholder:font-medium placeholder:text-muted-foreground/70 transition-[opacity,transform,filter] duration-200 motion-reduce:transition-none ${
                             titleShown
-                              ? 'translate-y-0 opacity-100 blur-0 delay-[40ms]'
+                              ? 'translate-y-0 opacity-100 blur-none delay-40'
                               : 'translate-y-1 opacity-0 blur-[2px]'
                           }`}
                         />
@@ -1654,7 +1679,6 @@ const ChatInputInner = forwardRef<InputBoxHandle, ChatInputProps>(
                             description: messageContent,
                             channelId: channelId,
                             ticketType: BaseTicketType.Support,
-                            ...(conversationId && { sourceConversationId: conversationId }),
                           };
 
                           const created = await createTicket(ticketPayload);
@@ -1750,7 +1774,6 @@ const ChatInputInner = forwardRef<InputBoxHandle, ChatInputProps>(
             projectId={(channel.projectId as string | null) || ''}
             trackSource={createTicketSource}
             initialDescription={ticketDescription}
-            sourceConversation={conversation ?? undefined}
             onTicketCreated={handleTicketCreated}
           />
         ) : null}

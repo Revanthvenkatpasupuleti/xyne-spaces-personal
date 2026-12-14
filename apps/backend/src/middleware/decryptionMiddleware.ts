@@ -3,7 +3,8 @@ import { AppError } from '@/middleware/errorHandler';
 import { getCryptoOperations } from '@/services/otel/cryptoMetrics';
 import { logger } from '@/utils/logger';
 import { getEncryptionProvider, isDekPassthrough } from '@/services/encryption';
-import { TRANSIT_KEY_COOKIE, type TransitCaller } from '@/services/encryption/types';
+import type { TransitCaller } from '@/services/encryption/types';
+import { sdkMutatorNameFor } from '@/api/sdk/operations';
 
 export function sanitizeForLog(value: unknown): string {
   return String(value ?? '').replace(/[\r\n]+/g, '');
@@ -30,9 +31,17 @@ function hasEncryptedFields(obj: unknown): boolean {
   return false;
 }
 
+/** Requests whose transit fields the route's encryption step transforms itself (encryptedRoute). */
+const transformedByRoute = new WeakSet<Request>();
+
+/** The login step leaves this request's transit fields for the route's own transform-request. */
+export function leaveBodyForRoute(req: Request): void {
+  transformedByRoute.add(req);
+}
+
 /**
- * Decrypt `ENC:v1|tk-<version>|…` fields with the keys derived for the caller's transit
- * public key (header or `xk` cookie). Runs after authentication: the auth middlewares call
+ * Decrypt `ENC:v1|tk-<version>|…` fields with the keys derived for the transit public key
+ * the caller's session registered. Runs after authentication: the auth middlewares call
  * it in place of `next()` once `req.user` is set, rather than it being mounted globally.
  */
 export async function decryptRequestBodyMiddleware(
@@ -40,31 +49,25 @@ export async function decryptRequestBodyMiddleware(
   _res: Response,
   next: NextFunction,
 ): Promise<void> {
+  if (transformedByRoute.has(req)) return next();
   await decryptRequestBody(req, next);
 }
 
 /**
- * Takes the Zero mutations that have a MUTATOR rule out of a push body for the whole-body
- * decrypt; `restore` puts them back at their positions.
+ * Requests whose mutations this middleware leaves alone: Zero pushes, and SDK v3 `/mutate` calls
+ * whose op runs a Zero mutator (`runCatalogMutation`). Each of their mutations goes through
+ * zero/encryptedMutation.ts prepareEncryptedMutations: a mutator with a manifest rule is
+ * transformed by the encryption service before it runs, and one without a rule takes plaintext
+ * args (transit ciphertext in them is refused).
  */
-async function holdRuleEncryptedMutations(body: unknown): Promise<{ restore: (body: unknown) => void }> {
-  const mutations = (body as { mutations?: unknown } | null)?.mutations;
-  if (!Array.isArray(mutations)) return { restore: () => undefined };
-  const ruled = new Set(await getEncryptionProvider().getClientEncryptedMutators());
-  const held = new Map<number, unknown>();
-  mutations.forEach((mutation, index) => {
-    if (ruled.has(String((mutation as { name?: unknown } | null)?.name))) {
-      held.set(index, mutation);
-      mutations[index] = null;
-    }
-  });
-  return {
-    restore: (target) => {
-      const out = (target as { mutations?: unknown[] } | null)?.mutations;
-      if (!Array.isArray(out)) return;
-      for (const [index, mutation] of held) out[index] = mutation;
-    },
-  };
+const ZERO_PUSH_PATHS = new Set(['/api/zero/push', '/api/zero/push-fallback']);
+
+function isZeroPush(req: Request): boolean {
+  return ZERO_PUSH_PATHS.has((req.originalUrl ?? '').split('?')[0]);
+}
+
+function runsCatalogMutation(req: Request): boolean {
+  return isZeroPush(req) || sdkMutatorNameFor(req) !== undefined;
 }
 
 export async function decryptRequestBody(req: Request, next: NextFunction): Promise<void> {
@@ -75,11 +78,7 @@ export async function decryptRequestBody(req: Request, next: NextFunction): Prom
       return next();
     }
 
-    // Zero pushes: mutations with a manifest rule are transformed one by one before their
-    // mutator runs (zero/encryptedMutation.ts), so leave them as sent.
-    const held = await holdRuleEncryptedMutations(req.body);
-    if (!hasEncryptedFields(req.body)) {
-      held.restore(req.body);
+    if (runsCatalogMutation(req) || !hasEncryptedFields(req.body)) {
       return next();
     }
 
@@ -105,7 +104,6 @@ export async function decryptRequestBody(req: Request, next: NextFunction): Prom
     });
 
     req.body = await getEncryptionProvider().decryptRequest(req.body, caller);
-    held.restore(req.body);
 
     logger.info('[decryptionMiddleware] request body decrypted successfully', {
       method: sanitizeForLog(method),
@@ -129,23 +127,38 @@ export async function decryptRequestBody(req: Request, next: NextFunction): Prom
 }
 
 /**
- * Whom the request's transit operations are for. The encryption service reads the `sid` of the
- * forwarded access token and uses the transit key the client registered for that session
- * (`POST /api/transit/register`); the backend never holds it. The `xk` cookie the register
- * route set goes along for a session the service has no key for.
+ * Whom the request's transit operations are for: the encryption service reads the `sid` of the
+ * forwarded access token and uses the transit key registered for that session.
  */
 export function transitCaller(req: Request): TransitCaller {
-  const cookie: unknown = req.cookies?.[TRANSIT_KEY_COOKIE];
-  const clientKey = typeof cookie === 'string' && cookie.length > 0 ? cookie : undefined;
-  return {
-    ...(req.authToken ? { authToken: req.authToken } : {}),
-    ...(clientKey ? { clientKey } : {}),
-  };
+  // Proxy traffic names only the proxy: never a session token.
+  if (req.proxyClient) {
+    return { proxyClient: req.proxyClient };
+  }
+  return req.authToken ? { authToken: req.authToken } : {};
 }
 
-/** Whether the request names a transit key at all (an access token or a key of its own). */
+// DISABLED: route removed (/api/sdk); kept for reference. Re-enable by uncommenting.
+// /**
+//  * Whom a request's client-encrypted mutations are for (transitCaller: the access token, whose
+//  * session's registered transit key the encryption service uses). Shared by Zero pushes and
+//  * the SDK's /mutate.
+//  */
+// export function mutationEncryptionContext(req: Request): MutationEncryptionContext {
+//   return transitCaller(req);
+// }
+
+/** Whether the request names a transit key at all (the proxy or an access token). */
 export function hasTransitCaller(caller: TransitCaller): boolean {
-  return Boolean(caller.authToken || caller.clientKey);
+  return Boolean(caller.proxyClient || caller.authToken);
+}
+
+/** Requests whose answer the typed framework already re-encrypted for the caller (framework/answerEncryption.ts). */
+const transformedAnswers = new WeakSet<Request>();
+
+/** The answer to `req` is already encrypted for its caller: encryptResponseBodyMiddleware sends it as it is. */
+export function markAnswerTransformed(req: Request): void {
+  transformedAnswers.add(req);
 }
 
 /**
@@ -164,7 +177,7 @@ export function encryptResponseBodyMiddleware(
   const originalJson = res.json.bind(res);
 
   res.json = ((body?: unknown): Response => {
-    if (!req.user?.sid || !body || typeof body !== 'object' || isDekPassthrough()) {
+    if (!req.user?.sid || !body || typeof body !== 'object' || isDekPassthrough() || transformedAnswers.has(req)) {
       return originalJson(body);
     }
 

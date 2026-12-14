@@ -24,7 +24,6 @@ import JoinChannel from '../JoinChannel/JoinChannel';
 import { ChatInput } from '../ChatInput';
 import FileListV2 from '../FileListV2';
 import PinListV2 from '../PinListV2';
-import KanbanBoardScreen from '../../../routes/KanbanBoardScreen';
 import CanvasTab from '../../Canvas/CanvasTab';
 import CanvasScreen from '../../Canvas/CanvasScreen';
 import { queries } from '../../../zero/queries';
@@ -35,6 +34,11 @@ import { DiscussionListContext, type DiscussionScope } from './DiscussionListCon
 import LinksTab from '../LinksTab/LinksTab';
 import { Archive } from 'lucide-react';
 import { useIsDmReadOnly } from '../../../hooks/useIsDmReadOnly';
+import { lazyComponent } from '../../../utils/lazyComponent';
+
+const KanbanBoardScreen = lazyComponent(
+  () => import('../../../routes/KanbanBoardScreen/KanbanBoardScreen'),
+);
 
 // Stable empty array — an inline `[]` here would be a new reference on every
 // render, causing useChannelSubscription's effect to unsubscribe/resubscribe
@@ -358,7 +362,7 @@ const ConversationPanelV2 = ({
                 // Discussions sit in a side panel whose foot the key hint would otherwise
                 // crowd, so the composer stands as far off it as the list ends above it.
                 <div
-                  className={`${discussionList ? 'pb-5' : 'pb-3'} bg-background px-[var(--composer-px)] [--composer-px:0.75rem]`}
+                  className={`${discussionList ? 'pb-5' : 'pb-3'} bg-background px-(--composer-px) [--composer-px:0.75rem]`}
                 >
                   <ChatInput
                     // eslint-disable-next-line jsx-a11y/no-autofocus

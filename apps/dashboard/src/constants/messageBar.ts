@@ -1,6 +1,5 @@
 export const MESSAGE_BAR_ACTION_IDS = [
   'reply',
-  'createTicket',
   'createSubTicket',
   'call',
   'notes',
@@ -22,7 +21,6 @@ export const MESSAGE_MENU_LEAD_IDS: readonly MessageBarActionId[] = [
   'askAI',
   'call',
   'notes',
-  'createTicket',
   'createSubTicket',
 ];
 export const MESSAGE_MENU_EDIT_IDS: readonly MessageBarActionId[] = ['edit', 'sendToChannel'];
@@ -40,8 +38,8 @@ export const BAR_MAX_TILT = 8;
 export const BAR_DROP_REACH = 28;
 
 export const BAR_SOCKET_CLASS =
-  'pointer-events-none absolute inset-0 rounded-md border-[1.5px] border-dashed border-foreground/15 bg-foreground/[0.02] opacity-0';
+  'pointer-events-none absolute inset-0 rounded-md border-[1.5px] border-dashed border-foreground/15 bg-foreground/2 opacity-0';
 export const BAR_SLOT_CLASS =
-  'absolute inset-0 rounded-sm border-[1.5px] border-dashed border-foreground/15 bg-foreground/[0.02]';
+  'absolute inset-0 rounded-sm border-[1.5px] border-dashed border-foreground/15 bg-foreground/2';
 export const BAR_PREVIEW_SLOT_CLASS = 'flex size-7 shrink-0 items-center justify-center';
 export const BAR_PREVIEW_ICON_SLOT_CLASS = `${BAR_PREVIEW_SLOT_CLASS} text-muted-foreground`;

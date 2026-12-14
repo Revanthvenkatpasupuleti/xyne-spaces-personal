@@ -12,6 +12,7 @@ import { useSummaryCache } from '../../hooks/useSummaryQuery';
 import { globalClickTracker } from '../../services/Analytics/globalClickTracker';
 import DOMPurify from 'dompurify';
 import { ChannelScopeType } from '@xyne/shared';
+import { decryptSocketPayload } from '../../services/encryptionInterceptors';
 
 // AI keypoints are markdown; convert **bold** → <strong>, then run through
 // DOMPurify with only <strong> allowed, so any HTML smuggled into the (prompt-injection-
@@ -97,7 +98,8 @@ interface SSEDeltaEvent {
 
 interface SSECompleteEvent {
   type: 'complete';
-  output?: SummaryOutput;
+  /** The summary's JSON (SummaryOutput), encrypted for this tab: read with readSummaryOutput. */
+  output?: unknown;
   conversationIdMapping?: Record<string, string>;
   messageIdMapping?: Record<string, string>; // For thread summaries
 }
@@ -142,6 +144,23 @@ function isValidSSEEvent(data: unknown): data is SSEEvent {
 // ============================================================================
 // Helper Functions
 // ============================================================================
+
+/**
+ * A summary stream's `output`: the summary's JSON as text, encrypted for this tab's transit key
+ * (the backend never opens it), or, for a summary cached before that, the object itself.
+ * Undefined when it cannot be read.
+ */
+export async function readSummaryOutput<T extends object>(output: unknown): Promise<T | undefined> {
+  if (output && typeof output === 'object') return output as T;
+  if (typeof output !== 'string') return undefined;
+  try {
+    const { output: text } = await decryptSocketPayload({ output });
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? (parsed as T) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 interface StreamingParsedContent {
   summary: string;
@@ -207,8 +226,8 @@ export function parseStreamingContent(content: string): StreamingParsedContent {
 // Copy icon matching the provided design
 const CopyIcon = (): ReactElement => (
   <div className='w-3.5 h-3.5 relative overflow-hidden'>
-    <div className='w-2 h-2 left-[5px] top-[5px] absolute outline outline-1 outline-offset-[-0.58px] outline-muted-foreground rounded-[1px]' />
-    <div className='w-2 h-2 left-[1.25px] top-[1.25px] absolute outline outline-1 outline-offset-[-0.58px] outline-muted-foreground rounded-[1px] bg-muted' />
+    <div className='w-2 h-2 left-[5px] top-[5px] absolute outline-solid outline-1 outline-offset-[-0.58px] outline-muted-foreground rounded-[1px]' />
+    <div className='w-2 h-2 left-[1.25px] top-[1.25px] absolute outline-solid outline-1 outline-offset-[-0.58px] outline-muted-foreground rounded-[1px] bg-muted' />
   </div>
 );
 
@@ -472,8 +491,9 @@ export const Summary = (props: SummaryProps): ReactElement => {
                     }
                     break;
 
-                  case 'complete':
-                    if (data.output) {
+                  case 'complete': {
+                    const output = await readSummaryOutput<SummaryOutput>(data.output);
+                    if (output) {
                       if (data.messageIdMapping) {
                         receivedMessageIdMapping = data.messageIdMapping;
                         setMessageIdMapping(data.messageIdMapping);
@@ -499,18 +519,15 @@ export const Summary = (props: SummaryProps): ReactElement => {
                       const finalKeyPoints =
                         keyPointsFromStream.length > 0
                           ? keyPointsFromStream
-                          : data.output.keyPoints || [];
+                          : output.keyPoints || [];
 
                       const completeOutput: SummaryOutput = {
-                        summary: finalParsed.summary || data.output.summary || '',
-                        messageCount:
-                          metadataRef.current.messageCount || data.output.messageCount || 0,
+                        summary: finalParsed.summary || output.summary || '',
+                        messageCount: metadataRef.current.messageCount || output.messageCount || 0,
                         participantCount:
-                          metadataRef.current.participantCount || data.output.participantCount || 0,
+                          metadataRef.current.participantCount || output.participantCount || 0,
                         ...(finalKeyPoints.length > 0 ? { keyPoints: finalKeyPoints } : {}),
-                        ...(data.output.topicSections
-                          ? { topicSections: data.output.topicSections }
-                          : {}),
+                        ...(output.topicSections ? { topicSections: output.topicSections } : {}),
                       };
 
                       setSummary(completeOutput);
@@ -529,7 +546,7 @@ export const Summary = (props: SummaryProps): ReactElement => {
                           participantCount: completeOutput.participantCount,
                           keyPointsCount: finalKeyPoints.length,
                           citationsCount: Object.keys(finalParsed.citations).length,
-                          hasTopicSections: !!data.output.topicSections,
+                          hasTopicSections: !!output.topicSections,
                           hasDateRange: !!(dateFrom || dateTo),
                           latencyMs: takeFetchLatencyMs(),
                         },
@@ -554,6 +571,7 @@ export const Summary = (props: SummaryProps): ReactElement => {
                       }
                     }
                     break;
+                  }
 
                   case 'error':
                     setError(data.error || 'An error occurred');
@@ -799,7 +817,7 @@ export const Summary = (props: SummaryProps): ReactElement => {
           <button
             aria-label='Close summary'
             onClick={onClose}
-            className='p-2 rounded-lg outline outline-1 outline-offset-[-1px] outline-input flex justify-center items-center gap-2.5 overflow-hidden hover:bg-accent transition-colors'
+            className='p-2 rounded-lg outline-solid outline-1 -outline-offset-1 outline-input flex justify-center items-center gap-2.5 overflow-hidden hover:bg-accent transition-colors'
             data-track-category='CHAT_SUMMARY'
             data-track-name='Close_Summary'
           >
@@ -836,7 +854,7 @@ export const Summary = (props: SummaryProps): ReactElement => {
               </div>
               <SkeletonLoader />
             </div>
-            <div className='absolute bottom-0 left-0 right-0 h-20 bg-gradient-to-t from-gray-50 to-transparent pointer-events-none' />
+            <div className='absolute bottom-0 left-0 right-0 h-20 bg-linear-to-t from-gray-50 to-transparent pointer-events-none' />
           </div>
         )}
 

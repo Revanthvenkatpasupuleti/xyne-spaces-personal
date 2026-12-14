@@ -1,17 +1,18 @@
 import { DatabaseClient } from '@/database/client';
-import { ReleaseChangeType, ReleaseEvent, Prisma, RCA, Impact, COE } from '@prisma/client';
+import { ReleaseChangeType, ReleaseEvent, Prisma } from '@prisma/client';
 import { FormContextType, FormEntityType } from '@xyne/shared';
 import { FormsRepository } from './formsRepository';
 import { logger } from '@/utils/logger';
 import type { ReleaseEventContext } from '@/services/release/core/types';
 import { saveReleaseFormValuesTx } from '@/bypassAcl/transactions/releaseRepository';
+import type { DbCOE, DbImpact, DbRCA, DbTx } from '@/database/db';
 
 export const prisma = DatabaseClient.getInstance();
 export const formsRepository = new FormsRepository();
 
-export type RCAWithRelations = RCA & {
-	impacts: Impact[];
-	coes: COE[];
+export type RCAWithRelations = DbRCA & {
+	impacts: DbImpact[];
+	coes: DbCOE[];
 	ticketTitle?: string;
 };
 
@@ -115,7 +116,7 @@ export class ReleaseRepository {
 
 	async createReleaseEvent(
 		input: Omit<Prisma.ReleaseEventCreateInput, 'id' | 'createdAt' | 'workspaceId'>,
-		tx?: Prisma.TransactionClient,
+		tx?: DbTx,
 	): Promise<ReleaseEvent> {
 		const client = tx || prisma;
 		const channel = await client.channel.findUniqueOrThrow({
@@ -141,8 +142,6 @@ export class ReleaseRepository {
 
 	/**
 	 * Persist a release change's form values + a FORM_SAVED audit event atomically.
-	 * Lives here (not on ReleaseService) so CommitAnalysisService can call it without
-	 * constructing a ReleaseService — that wiring created a circular dependency.
 	 */
 	// Release forms are seed data — they only change when re-seeded. The
 	// commit-analysis loops call saveReleaseFormValues once per changed file,
@@ -204,7 +203,7 @@ export class ReleaseRepository {
 					fieldId: field.id,
 					contextId: releaseContext.releaseId,
 					fieldValue: '',
-					actualFieldValue: formValuesRecord[field.fieldName] as Prisma.InputJsonValue,
+					value: formValuesRecord[field.fieldName] as Prisma.InputJsonValue,
 				}));
 
 			if (formEntityValuesData.length === 0) return;
@@ -226,7 +225,7 @@ export class ReleaseRepository {
 	async getRCAById(
 		rcaId: string,
 		options: FetchRCAOptions = {}
-	): Promise<RCA | RCAWithRelations | null> {
+	): Promise<DbRCA | RCAWithRelations | null> {
 		const { includeImpacts = false, includeCOEs = false } = options;
 
 		const rca = await prisma.rCA.findUnique({

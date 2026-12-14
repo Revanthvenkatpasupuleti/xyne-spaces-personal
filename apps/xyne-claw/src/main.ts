@@ -20,6 +20,7 @@ import { chatTitleRouter } from "./routes/chat-title.js";
 import { attachmentsRouter } from "./routes/attachments.js";
 import { xorDecideTryRouter } from "./routes/xor-decide-try.js";
 import { litellmModelsRouter } from "./routes/litellm-models.js";
+import { workflowSandboxRouter } from "./routes/workflow-sandbox.js";
 import { startSessionCleanup, flushAllActiveSessions } from "./session-store.js";
 import { beginDraining, isDraining } from "./drain.js";
 import { RUN_EXECUTION_QUEUE_NAME, markRunQueueDrainPaused, runQueueConcurrency, runQueueConnectionOptions, startRunQueueWorker } from "./run-queue-worker.js";
@@ -31,6 +32,8 @@ import { createLogger } from "./logger.js";
 import { installSandboxRepoConfigLoader } from "./sandbox-repo-configs.js";
 import { startPodAddressPublisher } from "./run-ownership.js";
 import { installGlobalHttpDispatcher } from "./http-dispatcher.js";
+import { flushLlmUsage, usageScopeMiddleware } from "./llm-usage.js";
+import { serviceSigningConfigured } from "./service-assertion.js";
 const log = createLogger("main");
 
 log.info(`[startup] global HTTP dispatcher capped at ${installGlobalHttpDispatcher()} connections per origin`);
@@ -39,11 +42,21 @@ const DRAIN_TIMEOUT_MS = Number(process.env["DRAIN_TIMEOUT"] ?? 900) * 1_000;
 const FATAL_FLUSH_TIMEOUT_MS = Number(process.env["FATAL_FLUSH_TIMEOUT_MS"] ?? 30_000);
 const HANDOFF_TURN_CAP_MS = Number(process.env["XYNE_HANDOFF_TURN_CAP_MS"] ?? 120_000);
 
-// Fail closed at boot. Every route is gated by the S2S key; serving without it
-// would leave the whole API unauthenticated. Refuse to start unless the key is
-// configured — there is no insecure escape hatch.
-if (!SERVER.s2sKey) {
-  log.error("[startup] FATAL: XYNE_CLAW_S2S_KEY is not set. Refusing to boot an unauthenticated service. Set the key.");
+// Fail closed at boot. Calls to claw-auth are signed with the runtime's own key,
+// and every inbound route accepts only claw-auth's signed assertions. Without
+// either the runtime can't work, so refuse to start — no insecure escape hatch.
+if (!serviceSigningConfigured()) {
+  log.error("[startup] FATAL: CLAW_RUNTIME_PRIVATE_KEY is missing or not an EC P-256 key. Refusing to boot. Set the key.");
+  process.exit(1);
+}
+// Conversation content is only ever sealed (the vault) or behind references (the data
+// plane); there is no plaintext mode.
+if (!SERVER.encryptionUrl || !SERVER.dataPlaneUrl) {
+  log.error("[startup] FATAL: CLAW_ENCRYPTION_URL and CLAW_DATA_PLANE_URL are required. Refusing to boot.");
+  process.exit(1);
+}
+if (!(process.env["CLAW_SERVICE_PUBLIC_KEYS"] ?? "").trim()) {
+  log.error("[startup] FATAL: CLAW_SERVICE_PUBLIC_KEYS is not set, so no inbound call from claw-auth can be verified. Refusing to boot.");
   process.exit(1);
 }
 
@@ -75,6 +88,7 @@ const runQueueWorker = startRunQueueWorker();
 
 const app = express();
 app.use(express.json({ limit: "50mb" }));
+app.use(usageScopeMiddleware);
 
 app.get("/health", (_req, res) => {
   res.json({ status: "ok", service: "xyne-claw", uptime: process.uptime() });
@@ -104,6 +118,7 @@ app.use(xorDecideTryRouter);
 app.use(chatTitleRouter);
 app.use(attachmentsRouter);
 app.use(litellmModelsRouter);
+app.use(workflowSandboxRouter);
 
 const server = app.listen(SERVER.port, () => {
   log.info(`[xyne-claw] Server listening on port ${SERVER.port}`);
@@ -161,6 +176,7 @@ async function shutdown(signal: string): Promise<void> {
   await stopRunControlSubscriber().catch((err) => {
     log.error("[xyne-claw] run control subscriber close failed:", err);
   });
+  await flushLlmUsage(FATAL_FLUSH_TIMEOUT_MS);
   await stopTelemetry();
   stopLoopWatchdog();
   server.close(() => process.exit(0));
@@ -173,9 +189,12 @@ async function fatalFlushAndExit(kind: string, reason: unknown): Promise<void> {
   log.error(`[xyne-claw] ${kind} — flushing active sessions before exit:`, reason);
   beginDraining();
   setTimeout(() => process.exit(1), FATAL_FLUSH_TIMEOUT_MS + 5_000).unref();
-  await flushAllActiveSessions(FATAL_FLUSH_TIMEOUT_MS).catch((err) => {
-    log.error(`[xyne-claw] fatal flush failed after ${kind}:`, err);
-  });
+  await Promise.all([
+    flushAllActiveSessions(FATAL_FLUSH_TIMEOUT_MS).catch((err) => {
+      log.error(`[xyne-claw] fatal flush failed after ${kind}:`, err);
+    }),
+    flushLlmUsage(),
+  ]);
   server.close(() => process.exit(1));
 }
 

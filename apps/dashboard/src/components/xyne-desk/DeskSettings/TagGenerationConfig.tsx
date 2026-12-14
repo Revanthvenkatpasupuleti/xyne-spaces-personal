@@ -12,24 +12,20 @@ import { TAG_FORMAT_REGEX, TAG_FORMAT_MESSAGE, findDuplicateTags } from '@xyne/s
 import { TagChipInput } from '../../ui/TagChipInput/TagChipInput';
 import { useCategoryCatalog } from '../../../hooks/useCategoryCatalog';
 import { tagsApi } from '../../../api/tagsApi';
-// Disabled (LLM)
-// import { tagsConfigApi } from '../../../api/tagsConfigApi';
+import { tagsConfigApi } from '../../../api/tagsConfigApi';
 import type {
   CategoryCatalogEntry,
   TagCategories,
   TagCategoryConfig,
-  // Disabled (LLM)
-  // GeneratedTagPreviewItem,
+  GeneratedTagPreviewItem,
 } from '../../../api/tagsConfigApi';
-// Disabled (LLM)
-// import { TestClassificationForm } from './TestClassificationForm';
-// import { TagChip, CategoryLabel } from '../../tags/TagsBadge';
+import { TestClassificationForm } from './TestClassificationForm';
+import { TagChip, CategoryLabel } from '../../tags/TagsBadge';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const TAG_METHODS: { value: TagCategoryConfig['method']; label: string }[] = [
-  // Disabled (LLM)
-  // { value: 'llm', label: 'LLM' },
+  { value: 'llm', label: 'LLM' },
   { value: 'manual', label: 'Manual' },
 ];
 
@@ -53,9 +49,7 @@ const normalizeColor = (color?: string): string =>
 
 const EMPTY_FORM: CategoryFormState = {
   name: '',
-  // Disabled (LLM)
-  // method: 'llm',
-  method: 'manual',
+  method: 'llm',
   color: DEFAULT_COLOR,
   tags: [],
   blacklist: [],
@@ -115,8 +109,7 @@ export const TagGenerationConfig: React.FC<TagGenerationConfigProps> = ({
   error,
   saveCategories,
   sourceType = 'desk-email',
-  // Disabled (LLM)
-  // channelId,
+  channelId,
 }) => {
   const [editingName, setEditingName] = useState<string | null>(null);
   const [form, setForm] = useState<CategoryFormState | null>(null);
@@ -124,13 +117,12 @@ export const TagGenerationConfig: React.FC<TagGenerationConfigProps> = ({
   const [nameFormatError, setNameFormatError] = useState<string | null>(null);
   const [showNameSuggestions, setShowNameSuggestions] = useState(false);
 
-  // Disabled (LLM)
-  // // ── Preview state ──────────────────────────────────────────────────────────
-  // const [testSubject, setTestSubject] = useState('');
-  // const [testBody, setTestBody] = useState('');
-  // const [previewResult, setPreviewResult] = useState<GeneratedTagPreviewItem[] | null>(null);
-  // const [isPreviewing, setIsPreviewing] = useState(false);
-  // const [previewError, setPreviewError] = useState<string | null>(null);
+  // ── Preview state ──────────────────────────────────────────────────────────
+  const [testSubject, setTestSubject] = useState('');
+  const [testBody, setTestBody] = useState('');
+  const [previewResult, setPreviewResult] = useState<GeneratedTagPreviewItem[] | null>(null);
+  const [isPreviewing, setIsPreviewing] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   // ── Category-name autocomplete ─────────────────────────────────────────────
   const isAdding = editingName === '__new__';
@@ -280,34 +272,32 @@ export const TagGenerationConfig: React.FC<TagGenerationConfigProps> = ({
     }
   };
 
-  // Disabled (LLM)
-  // // ── Preview handler ────────────────────────────────────────────────────────
-  // const handleRunPreview = async () => {
-  //   if (!channelId) return;
-  //   setPreviewResult(null);
-  //   setPreviewError(null);
-  //   if (!hasLlmCategories) {
-  //     setPreviewError('At least one LLM category is required to test tag generation.');
-  //     return;
-  //   }
-  //   setIsPreviewing(true);
-  //   try {
-  //     const tags = await tagsConfigApi.previewTagGeneration(channelId, testSubject, testBody);
-  //     setPreviewResult(tags);
-  //   } catch {
-  //     setPreviewError('Tag generation preview failed. Please try again.');
-  //   } finally {
-  //     setIsPreviewing(false);
-  //   }
-  // };
+  // ── Preview handler ────────────────────────────────────────────────────────
+  const handleRunPreview = async () => {
+    if (!channelId) return;
+    setPreviewResult(null);
+    setPreviewError(null);
+    if (!hasLlmCategories) {
+      setPreviewError('At least one LLM category is required to test tag generation.');
+      return;
+    }
+    setIsPreviewing(true);
+    try {
+      const tags = await tagsConfigApi.previewTagGeneration(channelId, testSubject, testBody);
+      setPreviewResult(tags);
+    } catch {
+      setPreviewError('Tag generation preview failed. Please try again.');
+    } finally {
+      setIsPreviewing(false);
+    }
+  };
 
   // ── Render ─────────────────────────────────────────────────────────────────
 
   const fieldDisabled = !canManage || isSaving;
   const categoryEntries = Object.entries(categories);
   const showBlacklistAndCount = form?.method !== 'manual';
-  // Disabled (LLM)
-  // const hasLlmCategories = Object.values(categories).some(c => c.method === 'llm');
+  const hasLlmCategories = Object.values(categories).some(c => c.method === 'llm');
 
   return (
     <div className='flex flex-col gap-[16px]'>
@@ -439,13 +429,13 @@ export const TagGenerationConfig: React.FC<TagGenerationConfigProps> = ({
                   placeholder='eg. topic'
                   disabled={fieldDisabled}
                   autoComplete='off'
-                  className='w-full max-w-[300px] rounded-[10px] border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-desk-helper focus:outline-none focus:ring-1 focus:ring-desk-accent disabled:opacity-50'
+                  className='w-full max-w-[300px] rounded-[10px] border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-desk-helper focus:outline-hidden focus:ring-1 focus:ring-desk-accent disabled:opacity-50'
                   data-track-category='DeskSettings'
                   data-track-name='TagCategoryName'
                 />
                 {nameFormatError && <p className='mt-1 text-xs text-red-500'>{nameFormatError}</p>}
                 {showNameSuggestions && nameSuggestions.length > 0 && (
-                  <div className='absolute left-0 top-full z-10 mt-1 max-h-[14rem] w-full overflow-y-auto rounded-[10px] border border-border bg-background py-1 shadow-lg'>
+                  <div className='absolute left-0 top-full z-10 mt-1 max-h-56 w-full overflow-y-auto rounded-[10px] border border-border bg-background py-1 shadow-lg'>
                     {nameSuggestions.map(entry => (
                       <button
                         key={entry.name}
@@ -527,7 +517,7 @@ export const TagGenerationConfig: React.FC<TagGenerationConfigProps> = ({
                   placeholder='Describe how to choose tags for this category'
                   spellCheck={false}
                   disabled={fieldDisabled}
-                  className='h-[100px] w-full rounded-[10px] border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-desk-helper focus:outline-none focus:ring-1 focus:ring-desk-accent disabled:opacity-50'
+                  className='h-[100px] w-full rounded-[10px] border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-desk-helper focus:outline-hidden focus:ring-1 focus:ring-desk-accent disabled:opacity-50'
                   data-track-category='DeskSettings'
                   data-track-name='TagCategoryPrompt'
                 />
@@ -595,7 +585,7 @@ export const TagGenerationConfig: React.FC<TagGenerationConfigProps> = ({
                   }}
                   placeholder='eg. 3'
                   disabled={fieldDisabled}
-                  className='w-full max-w-[120px] rounded-[10px] border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-desk-helper focus:outline-none focus:ring-1 focus:ring-desk-accent disabled:opacity-50'
+                  className='w-full max-w-[120px] rounded-[10px] border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-desk-helper focus:outline-hidden focus:ring-1 focus:ring-desk-accent disabled:opacity-50'
                   data-track-category='DeskSettings'
                   data-track-name='TagCategoryMaxTags'
                 />
@@ -654,8 +644,6 @@ export const TagGenerationConfig: React.FC<TagGenerationConfigProps> = ({
         )}
       </div>
 
-      {/* Disabled (LLM) */}
-      {/*
       {channelId && (
         <TestClassificationForm
           title='Test tag generation'
@@ -694,7 +682,6 @@ export const TagGenerationConfig: React.FC<TagGenerationConfigProps> = ({
           )}
         </TestClassificationForm>
       )}
-      */}
     </div>
   );
 };

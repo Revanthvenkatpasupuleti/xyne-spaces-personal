@@ -1,4 +1,6 @@
 import { ReadonlyJSONValue, Transaction, defineMutators, defineMutator } from '@rocicorp/zero';
+import type { CanvasBlob, CanvasMigratingMarker, CanvasStoredContent } from '../crypto/canvasBlob.js';
+import { canvasStoredContentSchema as canvasStoredContentShape } from '@xyne/spec';
 import {
   ChannelRole,
   AgentProactivityMode,
@@ -105,10 +107,17 @@ import {
 import { isSdlcTreeItemType } from '../sdlcFolderAncestry.js';
 import { refileSdlcFolderEdges } from './sdlcFolderAncestry.js';
 import { parseFieldOptions, serializeFieldOptions } from '../utils/formFieldOptions.js';
+import { assertFieldTypeUnchanged } from '../utils/formEntityValueColumns.js';
 import {
   validateFieldBranches,
   validateUniqueFieldNames,
-  assertFieldIsCurrentlyActive,
+  assertFormEntityValueWrites,
+  upsertManyFormEntityValues,
+  upsertManyFormEntityValuesArgs,
+  writeFormEntityValueCreate,
+  writeFormEntityValueUpdate,
+  moveFormEntityValue,
+  newValueOf,
 } from './formsMutatorHelpers.js';
 import type { MessageType as MessageTypeEnum } from './schema.js';
 import { extractAllMentions } from '../utils/mentionParser.js';
@@ -236,6 +245,73 @@ async function resolveCollectionPermissionRole(
   return role;
 }
 
+// @xyne/spec has no Zero types: the stored-content schema gets them here.
+const canvasStoredContentSchema = canvasStoredContentShape as unknown as z.ZodType<CanvasStoredContent, ReadonlyJSONValue>;
+
+// Inline: the canvasBlob helpers import yjs, kept out of this module.
+const isCanvasBlob = (v: unknown): v is CanvasBlob =>
+  typeof v === 'object' && v !== null && (v as { _enc?: unknown })._enc === 'v1';
+export const isCanvasMigrating = (v: unknown): v is CanvasMigratingMarker =>
+  typeof v === 'object' && v !== null && (v as { _migrating?: unknown })._migrating === 'v1';
+
+/** the integer `rev` of a canvas DB JSON envelope (blob or marker). Plain blocks are rev 0. */
+export function canvasContentRev(content: CanvasStoredContent | ReadonlyJSONValue | undefined): number {
+  const rev = (content as { rev?: unknown } | null)?.rev;
+  return !Array.isArray(content) && Number.isInteger(rev) ? (rev as number) : 0;
+}
+
+/** keyed = the DB JSON is a blob, or a migration marker (its key may already exist). */
+export function isCanvasContentKeyed(canvas: { content: CanvasStoredContent | ReadonlyJSONValue }): boolean {
+  return isCanvasBlob(canvas.content) || isCanvasMigrating(canvas.content);
+}
+
+/**
+ * Every write of `canvases.content`: no plaintext on a keyed canvas, and a conditional write
+ * on `rev`. Returns the value to store, an envelope with `rev = baseRev + 1`.
+ */
+export function checkCanvasContentWrite(
+  canvas: { content: CanvasStoredContent | ReadonlyJSONValue; metadata?: unknown },
+  next: CanvasStoredContent,
+  baseRev: number | undefined,
+): CanvasStoredContent {
+  if (isCanvasContentKeyed(canvas) && !isCanvasBlob(next) && !(isCanvasMigrating(next) && isCanvasMigrating(canvas.content))) {
+    throw new Error('CANVAS_CONTENT_MUST_BE_ENCRYPTED: this canvas takes only encrypted content');
+  }
+  const envelope = isCanvasBlob(next) || isCanvasMigrating(next);
+  // Old bundles send plain blocks with no baseRev; they never write over an envelope.
+  if (baseRev === undefined && !envelope && Array.isArray(canvas.content)) return next;
+  if (baseRev === undefined || canvasContentRev(canvas.content) !== baseRev) {
+    throw new Error('CANVAS_REV_CONFLICT: the canvas content changed; read it again and retry');
+  }
+  return envelope ? { ...next, rev: baseRev + 1 } : next;
+}
+
+/**
+ * A version's content and dedupe key. A keyed canvas's version is a copy of its current blob, so the
+ * caller sends none. A blob the backend wrote has no `contentHash` (Enc hashes no backend plaintext),
+ * so its copy dedupes on nothing: the version id.
+ */
+export function canvasVersionContent(
+  canvas: { content: CanvasStoredContent | ReadonlyJSONValue; metadata?: unknown },
+  id: string,
+  args: { content?: CanvasStoredContent | undefined; contentHash?: string | undefined },
+): { content: ReadonlyJSONValue; contentHash: string } {
+  if (!isCanvasContentKeyed(canvas)) {
+    if (args.content === undefined || !args.contentHash) {
+      throw new Error('CANVAS_VERSION_CONTENT_REQUIRED: send the version content and its hash');
+    }
+    return { content: args.content as ReadonlyJSONValue, contentHash: args.contentHash };
+  }
+  if (args.content !== undefined || args.contentHash !== undefined) {
+    throw new Error('CANVAS_VERSION_CONTENT_FROM_SERVER: a keyed canvas version copies its current content; send none');
+  }
+  if (!isCanvasBlob(canvas.content)) {
+    throw new Error('CANVAS_VERSION_NOT_READY: the canvas content is not encrypted yet');
+  }
+  const hash = canvas.content.contentHash;
+  return { content: canvas.content as ReadonlyJSONValue, contentHash: typeof hash === 'string' && hash ? hash : id };
+}
+
 export const ATTACHMENT_STILL_UPLOADING = 'Attachment is still uploading';
 
 /**
@@ -309,9 +385,8 @@ import {
 } from '../utils/ticketMetadata.js';
 import {
   parseSlashCommandArtifactMessage,
-  withSlashCommandArtifactClosed,
+  withSlashCommandArtifactClosedMetadata,
 } from '../utils/slashCommandArtifact.js';
-import { stringFromFormValue } from '../tickets/utils.js';
 
 async function getConversationSeenCutoffAt(
   tx: Transaction<Schema>,
@@ -565,9 +640,6 @@ async function deleteConversationWithParticipants(
 
   await tx.mutate.conversations.delete({ conversationId });
 }
-
-const FORM_VALUE_CHANGED_MESSAGE =
-  'Form value changed. Review the latest form changes before saving.';
 
 export const mutators = defineMutators({
   notificationSettings: {
@@ -1976,6 +2048,8 @@ export const mutators = defineMutators({
         type: z.nativeEnum(MessageType),
         attachmentIds: z.array(z.string()).optional(),
         entityLinkContext: entityLinkContextSchema.optional(),
+        /** Server-only: the sender's Claw run approval (messages/send.ts); not stored with the message. */
+        clawRunApproval: z.string().max(4096).optional(),
       }),
       async ({
         tx,
@@ -2167,21 +2241,6 @@ export const mutators = defineMutators({
         }
       },
     ),
-    update: defineMutator(
-      z.object({ messageId: z.string(), content: z.string() }),
-      async ({ tx, args: { messageId, content } }) => {
-        if (content === '') {
-          throw new Error('Message content or files are required to start a conversation');
-        }
-
-        await tx.mutate.messages.update({
-          messageId,
-          content: content,
-          edited: true,
-        });
-        await updateInitialMessageMdField(tx, { messageId }, { content, edited: true });
-      },
-    ),
     togglePin: defineMutator(
       z.object({ conversationId: z.string() }),
       async ({ tx, args: { conversationId } }) => {
@@ -2203,6 +2262,7 @@ export const mutators = defineMutators({
       z.object({
         targetChannelId: z.string(),
         originalMessageId: z.string(),
+        // What the forwarder wrote: the only part of the forward the client sends (encrypted).
         optionalMessage: z.string().optional(),
         conversationId: z.string(),
         messageId: z.string(),
@@ -2271,7 +2331,8 @@ export const mutators = defineMutators({
 
         const now = timestamp;
 
-        // Create XML content for the forwarded message
+        // The forward's XML for the local row only, so it shows at once: the server builds the
+        // stored one itself from the original (forwardedMessageTemplate) and sync replaces this.
         const xmlContent = createForwardedMessageXml({
           originalMessageId,
           originalSenderId: originalMessage.senderId,
@@ -2566,6 +2627,8 @@ export const mutators = defineMutators({
         messageId: z.string(),
         childConversationId: z.string().optional(),
         attachmentIds: z.array(z.string()).optional(),
+        /** Server-only: the sender's Claw run approval (messages/send.ts); not stored with the message. */
+        clawRunApproval: z.string().max(4096).optional(),
       }),
       async ({
         tx,
@@ -2831,8 +2894,10 @@ export const mutators = defineMutators({
         }
 
         if (content !== undefined) {
+          // A forward's `content` is only its new optional text. The forward is rebuilt around it
+          // here for the local row; the server builds the stored one the same way
+          // (forwardedMessageEditTemplate) and sync replaces this.
           if (isForwardedMessage) {
-            // For forwarded messages, parse XML, update optionalText, and re-serialize
             const parsedForwarded = parseForwardedMessageXml(message.content);
             if (parsedForwarded) {
               const updatedXmlContent = createForwardedMessageXml({
@@ -2892,13 +2957,12 @@ export const mutators = defineMutators({
           throw new Error('This incident is already closed');
         }
 
-        const content = withSlashCommandArtifactClosed(message.content, {
+        // The close goes into metadata, not the FlowJSON: the server cannot rewrite content
+        // that may be encrypted (see SLASH_COMMAND_ARTIFACT_CLOSED_KEY).
+        const metadata = withSlashCommandArtifactClosedMetadata(message.metadata, {
           closedAt: timestamp,
           closedBy: ctx.userID,
         });
-        if (!content) {
-          throw new Error('Message is not a slash command artifact');
-        }
 
         if (artifact) {
           await tx.mutate.message_artifacts.update({
@@ -2909,8 +2973,8 @@ export const mutators = defineMutators({
         }
         // Deliberately not `edited: true` — closing is a lifecycle transition,
         // not an edit, and must not raise a "message edited" notification.
-        await tx.mutate.messages.update({ messageId, content });
-        await updateInitialMessageMdField(tx, { messageId }, { content });
+        await tx.mutate.messages.update({ messageId, metadata });
+        await updateInitialMessageMdField(tx, { messageId }, { metadata: JSON.stringify(metadata) });
       },
     ),
     updateShowInChannel: defineMutator(
@@ -4101,9 +4165,11 @@ export const mutators = defineMutators({
           zql.conversations.where('conversationId', conversationId).one(),
         );
 
-        if (!conversation) {
-          throw new Error('Conversation not found');
-        }
+        // Client-only mutator (the server runs its own in apps/backend). The thread can be on screen
+        // without its conversation row in the client's Zero store (fallback mode, or an old thread
+        // this client never synced). Throwing would drop the mutation before it is pushed, so the
+        // server would never mark the thread read: skip the optimistic update and let it push.
+        if (!conversation) return;
 
         const channelId = conversation.channelId;
 
@@ -6251,7 +6317,7 @@ export const mutators = defineMutators({
       z.object({
         id: z.string(),
         title: z.string().optional(),
-        content: z.any().optional(),
+        content: canvasStoredContentSchema.optional(),
         visibility: z.nativeEnum(CanvasVisibility).optional(),
         isCollaborative: z.boolean().optional(),
         folderId: z.string().nullable().optional(),
@@ -6264,11 +6330,12 @@ export const mutators = defineMutators({
         // authorization flows through the participant checks below.
         viewAccessId: z.string().optional(),
         editAccessId: z.string().optional(),
+        baseRev: z.number().int().min(0).optional(),
       }),
       async ({
         tx,
         ctx,
-        args: { id, title, content, visibility, isCollaborative, folderId, projectId, channelId, timestamp },
+        args: { id, title, content, visibility, isCollaborative, folderId, projectId, channelId, timestamp, baseRev },
       }) => {
         const canvas = await tx.run(zql.canvases.where('id', id).one());
         if (!canvas) {
@@ -6343,14 +6410,18 @@ export const mutators = defineMutators({
           });
         }
 
+        // is the server's check: a rebase replays this write over rows that already hold it.
+        const localRev = tx.location === 'client' && baseRev !== undefined ? canvasContentRev(canvas.content) : baseRev;
+        const stored = content === undefined ? undefined : checkCanvasContentWrite(canvas, content, localRev);
+        // writing the migration marker is not an edit.
+        const markerOnly = isCanvasMigrating(content) && title === undefined;
         await tx.mutate.canvases.update({
           id,
-          lastEditedBy: ctx.userID,
-          lastEditedAt: timestamp,
+          ...(!markerOnly && { lastEditedBy: ctx.userID, lastEditedAt: timestamp }),
           updatedAt: timestamp,
           ...(title !== undefined && { title }),
           // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-          ...(content !== undefined && { content }),
+          ...(stored !== undefined && { content: stored as ReadonlyJSONValue }),
           ...(visibility !== undefined && { visibility }),
           ...(isCollaborative !== undefined && { isCollaborative }),
           ...(folderId !== undefined && { folderId }),
@@ -7100,11 +7171,12 @@ export const mutators = defineMutators({
         id: z.string(),
         canvasId: z.string(),
         name: z.string().min(1).max(120),
-        content: z.any(),
-        contentHash: z.string().min(1),
+        // none for a keyed canvas: its version copies the current content blob.
+        content: canvasStoredContentSchema.optional(),
+        contentHash: z.string().min(1).optional(),
         timestamp: z.number(),
       }),
-      async ({ tx, ctx, args: { id, canvasId, name, content, contentHash, timestamp } }) => {
+      async ({ tx, ctx, args: { id, canvasId, name, timestamp, ...sent } }) => {
         const canvas = await tx.run(zql.canvases.where('id', canvasId).one());
         if (!canvas) {
           throw new Error('Canvas not found');
@@ -7118,6 +7190,7 @@ export const mutators = defineMutators({
         if (!canEdit) {
           throw new Error('You do not have permission to edit this canvas');
         }
+        const { content, contentHash } = canvasVersionContent(canvas, id, sent);
 
         const existingVersion = await tx.run(
           zql.canvas_versions.where('canvasId', canvasId).where('contentHash', contentHash).one(),
@@ -7201,6 +7274,7 @@ export const mutators = defineMutators({
           throw new Error('You do not have permission to edit this canvas');
         }
 
+        // a collaborative canvas is restored through the editor, whatever the version format.
         await tx.mutate.canvases.update({
           id: canvas.id,
           lastEditedBy: ctx.userID,
@@ -7213,6 +7287,38 @@ export const mutators = defineMutators({
           id: version.id,
           updatedAt: timestamp,
         });
+      },
+    ),
+    reseal: defineMutator(
+      z.object({
+        id: z.string(),
+        content: canvasStoredContentSchema,
+        contentHash: z.string().min(1),
+        timestamp: z.number(),
+      }),
+      async ({ tx, ctx, args: { id, content, contentHash, timestamp } }) => {
+        const version = await tx.run(zql.canvas_versions.where('id', id).one());
+        if (!version) {
+          throw new Error('Canvas version not found');
+        }
+        const canvas = await tx.run(zql.canvases.where('id', version.canvasId).one());
+        if (!canvas) {
+          throw new Error('Canvas not found');
+        }
+        const canEdit = await hasCanvasVersionEditAccess(tx, canvas, ctx.userID, {
+          role: ctx.role,
+          workspaceId: ctx.workspaceId,
+        });
+        if (!canEdit) {
+          throw new Error('You do not have permission to edit this canvas');
+        }
+        // plaintext → blob only, and only on a canvas that has its key.
+        if (!isCanvasContentKeyed(canvas) || !isCanvasBlob(content)) {
+          throw new Error('CANVAS_VERSION_RESEAL_REFUSED: only a plaintext version can be resealed, with a blob');
+        }
+        // A replay (Zero rebase, push retry) finds its own blob: no-op, never blob over blob.
+        if (isCanvasBlob(version.content)) return;
+        await tx.mutate.canvas_versions.update({ id, content, contentHash, updatedAt: timestamp });
       },
     ),
   },
@@ -8967,6 +9073,8 @@ export const mutators = defineMutators({
             favicon: z.string().optional(),
           })
           .optional(),
+        /** The link's description, top-level so the server can take it encrypted; `link.description` is the older place. */
+        linkDescription: z.string().trim().max(2000).optional(),
         timestamp: z.number(),
       }),
       async ({ tx, ctx, args }) => {
@@ -9017,7 +9125,7 @@ export const mutators = defineMutators({
             channelId: args.channelId,
             url: args.link.url,
             title: args.link.title,
-            description: args.link.description ?? null,
+            description: args.linkDescription ?? args.link.description ?? null,
             favicon: args.link.favicon ?? null,
             visibility: LinkVisibility.DEFAULT,
             createdBy: ctx.userID,
@@ -9358,6 +9466,7 @@ export const mutators = defineMutators({
                 .one(),
             );
             if (found) {
+              assertFieldTypeUnchanged(found.fieldType, fieldType, fieldName);
               await tx.mutate.form_fields.update({
                 id: found.id,
                 globalFieldId: null,
@@ -9425,6 +9534,7 @@ export const mutators = defineMutators({
 
               const legacyRow = existingById.get(legacyFieldId);
               if (legacyRow && !legacyRow.globalFieldId) {
+                assertFieldTypeUnchanged(legacyRow.fieldType, field.fieldType, fieldName);
                 await tx.mutate.form_fields.update({
                   id: legacyRow.id,
                   fieldName,
@@ -9445,6 +9555,7 @@ export const mutators = defineMutators({
             if (definitionId) {
               const existingGlobal = await tx.run(zql.global_fields.where('id', definitionId).one());
               if (existingGlobal) {
+                assertFieldTypeUnchanged(existingGlobal.fieldType, field.fieldType, fieldName);
                 if (scopedProjectId && existingGlobal.projectId !== scopedProjectId) {
                   throw new Error(`Field ${field.id} does not belong to this form`);
                 }
@@ -9549,7 +9660,7 @@ export const mutators = defineMutators({
                 zql.form_entity_values.where('formId', formId).where('fieldId', row.id),
               );
               for (const value of legacyValues) {
-                await tx.mutate.form_entity_values.update({
+                await moveFormEntityValue(tx, {
                   id: value.id,
                   fieldId: definitionId,
                   updatedAt: now,
@@ -9637,78 +9748,19 @@ export const mutators = defineMutators({
         contextId: z.string().optional(),
         version: z.number().optional(),
       }),
-      async ({
-        tx,
-        ctx,
-        args: {
-          id,
-          entityId,
-          entityType,
-          fieldId,
-          newValue,
-          timestamp,
-          contextId,
-          version,
-        },
-      }) => {
-        // Legacy create path: older clients only know form_fields ids, so resolve
-        // formId from the legacy row. global fields must use createV2.
-        const legacyField = await tx.run(
-          zql.form_fields.where('id', fieldId).related('globalField').one(),
-        );
-        const resolvedFieldId = legacyField?.globalFieldId ?? legacyField?.id;
-        const fieldType = legacyField?.globalField?.fieldType ?? legacyField?.fieldType;
-        if (!legacyField || !resolvedFieldId || !fieldType) {
+      async ({ tx, ctx, args }) => {
+        // Legacy create path: older clients only know form_fields ids, so resolve formId from the
+        // legacy row. Global fields must use createV2.
+        const legacyField = await tx.run(zql.form_fields.where('id', args.fieldId).one());
+        if (!legacyField) {
           throw new Error('Form field not found, cannot make an entry');
         }
-        const formId = legacyField.formId;
-        const fieldName = legacyField.globalField?.fieldName ?? legacyField.fieldName ?? 'Field';
-
-        await assertFieldIsCurrentlyActive(
-          tx,
-          {
-            id: resolvedFieldId,
-            formId,
-            fieldName,
-            parentOptionId: legacyField.parentOptionId,
-          },
-          entityId,
-          entityType,
-        );
-
-        // Determine actualFieldValue based on field type
-        const isMultiValue =
-          fieldType === FormFieldType.MULTI_SELECT || fieldType === FormFieldType.USER;
-        const actualFieldValue = isMultiValue ? newValue : newValue[0] || null;
-
-        // Upsert the form entity value
-        await tx.mutate.form_entity_values.insert({
+        const write = await writeFormEntityValueCreate(tx, {
+          ...args,
+          formId: legacyField.formId,
           workspaceId: ctx.workspaceId,
-          id,
-          entityId,
-          entityType,
-          fieldId: resolvedFieldId,
-          formId,
-          ...(contextId && { contextId }),
-          version: version ?? 1,
-          fieldValue: '',
-          actualFieldValue,
-          createdAt: timestamp,
-          updatedAt: timestamp,
         });
-
-        const nextAttachmentId =
-          fieldType === FormFieldType.DOC ? stringFromFormValue(actualFieldValue) : null;
-        if (entityType === FormEntityType.TICKET && fieldType === FormFieldType.DOC && nextAttachmentId) {
-          const nextAttachment = await tx.run(zql.message_attachments.where('id', nextAttachmentId).one());
-          if (
-            nextAttachment &&
-            (nextAttachment.entityId !== id ||
-              nextAttachment.entityType !== AttachmentEntityType.FORM_ENTITY_VALUE)
-          ) {
-            throw new Error('Attachment is not bound to this form value');
-          }
-        }
+        await assertFormEntityValueWrites(tx, [write]);
       },
     ),
     createV2: defineMutator(
@@ -9723,97 +9775,9 @@ export const mutators = defineMutators({
         contextId: z.string().optional(),
         version: z.number().optional(),
       }),
-      async ({
-        tx,
-        ctx,
-        args: {
-          id,
-          entityId,
-          entityType,
-          fieldId,
-          formId,
-          newValue,
-          timestamp,
-          contextId,
-          version,
-        },
-      }) => {
-        // Resolve the field type from the definition. fieldId may reference a new
-        // global_fields definition or a legacy form_fields row.
-        const globalField = await tx.run(zql.global_fields.where('id', fieldId).one());
-        const legacyField = globalField
-          ? null
-          : await tx.run(zql.form_fields.where('id', fieldId).related('globalField').one());
-
-        const resolvedFieldId = globalField?.id ?? legacyField?.globalFieldId ?? legacyField?.id;
-        const fieldType = globalField?.fieldType ?? legacyField?.globalField?.fieldType ?? legacyField?.fieldType;
-        if (!resolvedFieldId || !fieldType) {
-          throw new Error('Form field not found');
-        }
-        let membership: any = null;
-        if (globalField) {
-          membership = await tx.run(
-            zql.form_fields
-              .where('formId', formId)
-              .where('globalFieldId', globalField.id)
-              .related('globalField')
-              .one(),
-          );
-          if (!membership) {
-            throw new Error('Form field not found in this form');
-          }
-        } else if (legacyField?.formId !== formId) {
-          throw new Error('Form field not found in this form');
-        } else {
-          membership = legacyField;
-        }
-        const fieldName =
-          globalField?.fieldName ?? legacyField?.globalField?.fieldName ?? legacyField?.fieldName;
-        await assertFieldIsCurrentlyActive(
-          tx,
-          {
-            id: resolvedFieldId,
-            formId,
-            fieldName: fieldName ?? 'Field',
-            parentOptionId: membership?.parentOptionId,
-          },
-          entityId,
-          entityType,
-        );
-
-        // Determine actualFieldValue based on field type
-        const isMultiValue =
-          fieldType === FormFieldType.MULTI_SELECT || fieldType === FormFieldType.USER;
-        const actualFieldValue = isMultiValue ? newValue : newValue[0] || null;
-
-        // Upsert the form entity value
-        await tx.mutate.form_entity_values.insert({
-          workspaceId: ctx.workspaceId,
-          id,
-          entityId,
-          entityType,
-          fieldId: resolvedFieldId,
-          formId,
-          ...(contextId && { contextId }),
-          version: version ?? 1,
-          fieldValue: '',
-          actualFieldValue,
-          createdAt: timestamp,
-          updatedAt: timestamp,
-        });
-
-        const nextAttachmentId =
-          fieldType === FormFieldType.DOC ? stringFromFormValue(actualFieldValue) : null;
-        if (entityType === FormEntityType.TICKET && fieldType === FormFieldType.DOC && nextAttachmentId) {
-          const nextAttachment = await tx.run(zql.message_attachments.where('id', nextAttachmentId).one());
-          if (
-            nextAttachment &&
-            (nextAttachment.entityId !== id ||
-              nextAttachment.entityType !== AttachmentEntityType.FORM_ENTITY_VALUE)
-          ) {
-            throw new Error('Attachment is not bound to this form value');
-          }
-        }
+      async ({ tx, ctx, args }) => {
+        const write = await writeFormEntityValueCreate(tx, { ...args, workspaceId: ctx.workspaceId });
+        await assertFormEntityValueWrites(tx, [write]);
       },
     ),
     update: defineMutator(
@@ -9823,99 +9787,53 @@ export const mutators = defineMutators({
         updatedAt: z.number(),
         expectedValueUpdatedAt: z.number().nullable().optional(),
       }),
-      async ({
-        tx,
-        args: {
-          formEntityValueId,
-          newValue,
-          updatedAt,
-          expectedValueUpdatedAt,
-        },
-      }) => {
-        // Validate form entity value exists and get formField relation
-        const formEntityValue = await tx.run(
-          zql.form_entity_values
-            .where('id', formEntityValueId)
-            .related('formField')
-            .related('globalField')
-            .one(),
-        );
-
-        if (!formEntityValue) {
-          throw new Error('Form entity value not found');
-        }
-
-        if (
-          expectedValueUpdatedAt !== undefined &&
-          (formEntityValue.updatedAt ?? null) !== expectedValueUpdatedAt
-        ) {
-          throw new Error(FORM_VALUE_CHANGED_MESSAGE);
-        }
-
-        const fieldType = formEntityValue.globalField?.fieldType ?? formEntityValue.formField?.fieldType;
-        const resolvedFieldName =
-          formEntityValue.globalField?.fieldName ?? formEntityValue.formField?.fieldName;
-        const membership = formEntityValue.formField
-          ?? (formEntityValue.globalField
-            ? await tx.run(
-              zql.form_fields
-                .where('formId', formEntityValue.formId)
-                .where('globalFieldId', formEntityValue.globalField.id)
-                .related('globalField')
-                .one(),
-            )
-            : null);
-        if (membership) {
-          await assertFieldIsCurrentlyActive(
-            tx,
-            {
-              id: membership.globalFieldId ?? membership.id,
-              formId: membership.formId,
-              fieldName:
-                (membership as { globalField?: { fieldName?: string | null } }).globalField?.fieldName
-                ?? membership.fieldName
-                ?? resolvedFieldName
-                ?? 'Field',
-              parentOptionId: membership.parentOptionId,
-            },
-            formEntityValue.entityId,
-            formEntityValue.entityType,
-          );
-        }
-
-        // Determine what to store based on field type
-        const isMultiValue =
-          fieldType === FormFieldType.MULTI_SELECT || fieldType === FormFieldType.USER;
-        const valueToStore = isMultiValue
-          ? newValue // Store array for MULTI_SELECT/USER (including empty arrays)
-          : newValue[0] || null; // Store first element or null for other types
-
-        const nextDocAttachmentId =
-          fieldType === FormFieldType.DOC ? stringFromFormValue(valueToStore) : null;
-        if (
-          formEntityValue.entityType === FormEntityType.TICKET &&
-          fieldType === FormFieldType.DOC &&
-          nextDocAttachmentId
-        ) {
-          const nextAttachment = await tx.run(
-            zql.message_attachments.where('id', nextDocAttachmentId).one(),
-          );
-          if (
-            nextAttachment &&
-            (nextAttachment.entityId !== formEntityValueId ||
-              nextAttachment.entityType !== AttachmentEntityType.FORM_ENTITY_VALUE)
-          ) {
-            throw new Error('Attachment is not bound to this form value');
-          }
-        }
-
-        await tx.mutate.form_entity_values.update({
-          id: formEntityValueId,
-          actualFieldValue: valueToStore,
-          updatedAt,
-        });
+      async ({ tx, args }) => {
+        const write = await writeFormEntityValueUpdate(tx, args);
+        await assertFormEntityValueWrites(tx, [write]);
       },
     ),
+    // createV3 / updateV2 take a STRING field's text in textValue, which the client encrypts on the way to the server.
+    createV3: defineMutator(
+      z.object({
+        id: z.string(),
+        entityId: z.string(),
+        entityType: z.nativeEnum(FormEntityType),
+        fieldId: z.string(),
+        formId: z.string(),
+        newValue: z.array(z.string()),
+        textValue: z.string().nullable().optional(),
+        timestamp: z.number(),
+        contextId: z.string().optional(),
+        version: z.number().optional(),
+      }),
+      async ({ tx, ctx, args }) => {
+        const write = await writeFormEntityValueCreate(tx, {
+          ...args,
+          newValue: newValueOf(args),
+          workspaceId: ctx.workspaceId,
+        });
+        await assertFormEntityValueWrites(tx, [write]);
+      },
+    ),
+    updateV2: defineMutator(
+      z.object({
+        formEntityValueId: z.string(),
+        newValue: z.array(z.string()),
+        textValue: z.string().nullable().optional(),
+        updatedAt: z.number(),
+        expectedValueUpdatedAt: z.number().nullable().optional(),
+      }),
+      async ({ tx, args }) => {
+        const write = await writeFormEntityValueUpdate(tx, { ...args, newValue: newValueOf(args) });
+        await assertFormEntityValueWrites(tx, [write]);
+      },
+    ),
+    // Saves a whole form (e.g. a stage form) in one transaction. Use this instead of one
+    // createV2/update per field whenever several values change together: branch fields are
+    // validated after every value is written, so their order doesn't matter.
+    upsertMany: defineMutator(upsertManyFormEntityValuesArgs, async ({ tx, ctx, args }) => {
+      await upsertManyFormEntityValues(tx, ctx.workspaceId, args);
+    }),
   },
   dashboard: {
     upsert: defineMutator(
@@ -12226,15 +12144,23 @@ export const mutators = defineMutators({
       z.object({
         workspaceId: z.string(),
         timestamp: z.number(),
-        updates: z.object({
-          name: z.string().optional(),
-          description: z.string().optional(),
-        }),
+        name: z.string().optional(),
+        description: z.string().optional(),
+        // Older clients send the fields nested here.
+        updates: z
+          .object({
+            name: z.string().optional(),
+            description: z.string().optional(),
+          })
+          .optional(),
       }),
-      async ({ tx, args: { workspaceId, timestamp, updates } }) => {
+      async ({ tx, args: { workspaceId, timestamp, name, description, updates } }) => {
+        const nextName = name ?? updates?.name;
+        const nextDescription = description ?? updates?.description;
         await tx.mutate.workspaces.update({
           id: workspaceId,
-          ...updates,
+          ...(nextName !== undefined && { name: nextName }),
+          ...(nextDescription !== undefined && { description: nextDescription }),
           updatedAt: timestamp,
         });
       },

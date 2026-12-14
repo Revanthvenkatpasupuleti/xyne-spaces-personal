@@ -1,11 +1,27 @@
+import { randomBytes } from 'crypto';
 // import { Agent, LLMClient, createUserMessage } from '@framework'; // framework removed
 import { config } from '@/config/env';
 // import { extractAgentContent } from '@/utils/agentUtils';
 import { logger } from '@/utils/logger';
-// import { repositories } from '@/database/repositories';
+import { sanitizeForLog } from '@/middleware/decryptionMiddleware';
+import { repositories } from '@/database/repositories';
 // import { orgLLMCredentialService } from '@/services/orgLLMCredentialService';
 // import { OrgLLMServiceAccountPurpose } from '@xyne/shared';
-// import { runCallAiTask } from '@/services/callAi/callAiGateway';
+import { isGatewayLlmEnabled, runLlmOnGateway, runLlmOnGatewayForCanvas, runLlmOnGatewayForFacts, runLlmOnGatewayForPlaintext, gatewayAnswerFacts } from '@/services/callAi/gatewayLlm';
+import type { FieldFacts, GatewayAnswerName } from '@xyne/spec';
+import { isDirectLlmConfigured, runLlmDirect } from '@/services/callAi/directLlm';
+import type { SealedText } from '@/services/encryption/egress';
+import type { ReplyCanvas, SealedCanvasReply } from '@/services/encryption';
+import type { CanvasRefs } from '@/utils/canvasRef';
+
+/**
+ * Call AI engines, picked by TRANSIT_PROXY_ENABLED:
+ * - on: the egress transit proxy (gatewayLlm). A task marked `sealed` gets its reply as
+ *   workspace-DEK ciphertext to store as-is; the detailed-summary canvas operations
+ *   (PLAINTEXT_GATEWAY_OPERATIONS) get theirs decrypted. Any other task needs the reply as
+ *   plaintext the backend must not hold, so it is skipped.
+ * - off: LiteLLM directly (directLlm), plaintext.
+ */
 
 const DEFAULT_MODEL = 'glm-latest';
 
@@ -24,6 +40,11 @@ export type StreamingLlmResult =
   | { ok: true; content: string }
   | { ok: false; reason: StreamingLlmFailureReason; error?: string };
 
+/** executeLlmFacts' result: the reply's facts, never its text. */
+export type LlmFactsResult =
+  | { ok: true; facts: FieldFacts }
+  | { ok: false; reason: StreamingLlmFailureReason; error?: string };
+
 // Per-user recording-summary model tier. 'fast' (default) uses
 // config.llm.callRecordingFastLitellmModel; 'thinking' uses callRecordingThinkingLitellmModel.
 export type SummaryModelType = 'fast' | 'thinking';
@@ -35,9 +56,12 @@ export function resolveSummaryModel(modelType: SummaryModelType | undefined): st
     : config.llm.callRecordingFastLitellmModel || DEFAULT_MODEL;
 }
 
+/** A prompt: plain text, or SealedText when it holds sealed values (a channel's prompt, a call title). */
+export type CallPrompt = string | SealedText;
+
 export interface ExecuteStreamingLlmOptions {
-  userPrompt: string;
-  systemPrompt?: string;
+  userPrompt: CallPrompt;
+  systemPrompt?: CallPrompt;
   operation: string;
   callId?: string;
   /**
@@ -58,7 +82,53 @@ export interface ExecuteStreamingLlmOptions {
    * throttling is the caller's responsibility.
    */
   onDelta?: (accumulatedContent: string) => void | Promise<void>;
+  /** canvasRef tokens in the prompt: the egress proxy fills in keyed canvas text. Gateway only. */
+  canvasRefs?: CanvasRefs;
+  replyCanvas?: SummaryReplyCanvas;
+  /**
+   * The call's transcript is sealed: the prompt carries only its placeholders, and the
+   * encryption service fills them in on the way to the egress proxy. Gateway only, and only with
+   * `replyCanvas` (a reply to it is never decrypted here); never direct. executeLlmFacts takes it
+   * too: the reply comes back only as its answer contract's bounded facts.
+   */
+  sealedTranscript?: { workspaceId: string; transcript: SealedTranscriptInput };
 }
+
+/**
+ * Gateway only: Enc builds the summary canvas from the reply and seals it. On success the
+ * result is set on `sealed` and `content` is '': the backend never gets the text.
+ */
+export type SummaryReplyCanvas = ReplyCanvas & { sealed?: SealedCanvasReply };
+
+export interface CallLlmOptions {
+  modelType?: SummaryModelType;
+  /**
+   * The caller only stores the reply. With the transit proxy it then comes back as
+   * workspace-DEK ciphertext of `workspaceId`.
+   */
+  sealed?: { workspaceId: string; transcript?: SealedTranscriptInput };
+}
+
+/**
+ * A call's sealed transcript for the prompt: the agent's object as stored, which the backend
+ * cannot open. The prompt carries sealedTranscriptPlaceholder / sealedTranscriptNumberedPlaceholder
+ * where it goes, and the encryption service fills them inside the seal (gatewayLlm). Gateway only:
+ * there is no plaintext to send LiteLLM directly.
+ *
+ * `nonce` is fresh per run (newSealedTranscriptNonce) and only tokens carrying it are filled in, so
+ * text a user typed (a message, a title, a canvas) can never be taken for a placeholder.
+ */
+export type SealedTranscriptInput = { callId: string; sealed: string; nonce: string };
+
+/** A fresh nonce for one run's placeholders, as for canvasRef tokens (utils/canvasRef). */
+export const newSealedTranscriptNonce = (): string => randomBytes(16).toString('base64url');
+
+/** Where the prompt takes a sealed transcript (filled in by the encryption service, never here). */
+export const sealedTranscriptPlaceholder = (t: Pick<SealedTranscriptInput, 'nonce'>): string =>
+  `{{xyne:transcript:${t.nonce}}}`;
+/** Same, numbered `[n] [mm:ss] Speaker: text` for citations (numberTranscriptSegments). */
+export const sealedTranscriptNumberedPlaceholder = (t: Pick<SealedTranscriptInput, 'nonce'>): string =>
+  `{{xyne:transcript_numbered:${t.nonce}}}`;
 
 const failedResult = (status: string): ExtractedContent =>
   ({
@@ -67,34 +137,264 @@ const failedResult = (status: string): ExtractedContent =>
     status,
   }) as ExtractedContent;
 
-// LLM framework removed; original kept below.
-// Neither the framework LLM client nor the Claw path is wired up; every call LLM task fails closed.
-export async function executeCallLlmWithRetry(
-  _createAgent: () => unknown,
-  _buildPrompt: () => string,
-  operation: string,
-  callId: string,
-  _buildSystemPrompt?: () => string | undefined,
-): Promise<ExtractedContent> {
-  logger.warn(`[${callId || 'unknown'}] ${operation}_skipped`, { reason: 'llm_unavailable' });
+const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+function llmUnavailable(operation: string, callId: string | undefined, reason: string): ExtractedContent {
+  logger.warn(`[${sanitizeForLog(callId || 'unknown')}] ${operation}_skipped`, { reason });
   return failedResult('llm_unavailable');
 }
 
+/** A non-streaming call LLM task on the engine TRANSIT_PROXY_ENABLED picks (see the top of this file). */
+export async function executeCallLlmWithRetry(
+  _createAgent: () => unknown,
+  buildPrompt: () => CallPrompt,
+  operation: string,
+  callId: string,
+  buildSystemPrompt?: () => CallPrompt | undefined,
+  options: CallLlmOptions = {},
+): Promise<ExtractedContent> {
+  const builtSystemPrompt = buildSystemPrompt?.();
+  const systemPrompt =
+    typeof builtSystemPrompt === 'string' ? builtSystemPrompt.trim() || undefined : builtSystemPrompt;
+  const userPrompt = buildPrompt();
+  if (isGatewayLlmEnabled()) {
+    return options.sealed
+      ? runSealedOnGateway(operation, callId, userPrompt, systemPrompt, options.sealed.workspaceId, options.modelType, options.sealed.transcript)
+      : llmUnavailable(operation, callId, 'needs_plaintext_reply');
+  }
+  if (options.sealed?.transcript) {
+    return llmUnavailable(operation, callId, 'sealed_transcript_needs_gateway');
+  }
+  return runDirect(operation, callId, userPrompt, systemPrompt, options.modelType);
+}
+
+async function runSealedOnGateway(
+  operation: string,
+  callId: string,
+  userPrompt: CallPrompt,
+  systemPrompt: CallPrompt | undefined,
+  workspaceId: string,
+  modelType: SummaryModelType | undefined,
+  transcript?: SealedTranscriptInput,
+): Promise<ExtractedContent> {
+  try {
+    const content = await runLlmOnGateway({
+      operation,
+      callId: callId || 'unknown',
+      userPrompt,
+      systemPrompt,
+      model: resolveSummaryModel(modelType),
+      workspaceId,
+      transcript,
+    });
+    return { ok: true, content };
+  } catch (error) {
+    logger.warn(`[${sanitizeForLog(callId || 'unknown')}] ${operation}_gateway_failed`, { engine: 'gateway', error: errorMessage(error) });
+    return failedResult('gateway_failed');
+  }
+}
+
+async function runDirect(
+  operation: string,
+  callId: string | undefined,
+  userPrompt: CallPrompt,
+  systemPrompt: CallPrompt | undefined,
+  modelType: SummaryModelType | undefined,
+): Promise<ExtractedContent> {
+  if (!isDirectLlmConfigured()) {
+    return llmUnavailable(operation, callId, 'litellm_not_configured');
+  }
+  try {
+    const content = await runLlmDirect({ userPrompt, systemPrompt, model: resolveSummaryModel(modelType) });
+    return { ok: true, content };
+  } catch (error) {
+    logger.warn(`[${sanitizeForLog(callId || 'unknown')}] ${operation}_direct_failed`, { engine: 'direct', error: errorMessage(error) });
+    return failedResult('direct_failed');
+  }
+}
+
+/** Same as executeCallLlmWithRetry for best-effort extras such as labels and tickets. */
 export async function executeCallLlmOnce(
   _createAgent: () => unknown,
-  _prompt: string,
+  prompt: CallPrompt,
   operation: string,
   callId: string | undefined,
 ): Promise<ExtractedContent> {
-  logger.warn(`[${callId || 'unknown'}] ${operation}_skipped`, { reason: 'llm_unavailable' });
-  return failedResult('llm_unavailable');
+  return isGatewayLlmEnabled()
+    ? llmUnavailable(operation, callId, 'needs_plaintext_reply')
+    : runDirect(operation, callId, prompt, undefined, undefined);
 }
 
+/**
+ * A "streaming" call LLM task. Neither engine streams text back, so `onDelta` fires once with
+ * the complete content.
+ */
 export async function executeStreamingLlmRequest(
   options: ExecuteStreamingLlmOptions,
 ): Promise<StreamingLlmResult> {
-  logger.warn(`[${options.callId || 'unknown'}] ${options.operation}_skipped`, { reason: 'llm_unavailable' });
-  return { ok: false, reason: 'litellm_credentials_missing' };
+  const callId = options.callId || 'unknown';
+  if (options.sealedTranscript) {
+    // Never direct to LiteLLM (there is no plaintext transcript here to send), and never a reply
+    // decrypted here: a prompt holding the transcript could have the reply repeat it. Only the
+    // summary canvas Enc builds and seals (`replyCanvas`) carries such a reply.
+    if (isGatewayLlmEnabled() && options.replyCanvas) return runCanvasOnGateway(options, options.replyCanvas);
+    const reason = isGatewayLlmEnabled() ? 'sealed_transcript_needs_reply_canvas' : 'sealed_transcript_needs_gateway';
+    logger.warn(`[${sanitizeForLog(callId)}] ${options.operation}_skipped`, { reason });
+    logger.warn(`[${sanitizeForLog(callId)}] e2ee: backend_llm_refused`, { operation: options.operation, reason });
+    return { ok: false, reason: 'litellm_credentials_missing' };
+  }
+  if (isGatewayLlmEnabled()) {
+    if (options.replyCanvas) return runCanvasOnGateway(options, options.replyCanvas);
+    if (PLAINTEXT_GATEWAY_OPERATIONS.has(options.operation) && options.callId) {
+      return runPlaintextOnGateway(options);
+    }
+    logger.warn(`[${sanitizeForLog(callId)}] ${options.operation}_skipped`, { reason: 'needs_plaintext_reply' });
+    return { ok: false, reason: 'litellm_credentials_missing' };
+  }
+  if (!isDirectLlmConfigured()) {
+    logger.warn(`[${sanitizeForLog(callId)}] ${options.operation}_skipped`, { reason: 'litellm_not_configured' });
+    return { ok: false, reason: 'litellm_credentials_missing' };
+  }
+  try {
+    const content = await runLlmDirect({
+      userPrompt: options.userPrompt,
+      ...(options.systemPrompt ? { systemPrompt: options.systemPrompt } : {}),
+      model: resolveSummaryModel(options.modelType),
+      ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
+    });
+    await emitFinalDelta(options, content);
+    return { ok: true, content };
+  } catch (error) {
+    if (options.abortSignal?.aborted) return { ok: false, reason: 'cancelled' };
+    const message = errorMessage(error);
+    logger.warn(`[${sanitizeForLog(callId)}] ${options.operation}_direct_failed`, { engine: 'direct', error: message });
+    return { ok: false, reason: 'exception', error: `direct: ${message}` };
+  }
+}
+
+/**
+ * The reply's facts (GATEWAY_ANSWERS[answer]) for an output the backend only decides on (the
+ * summary template choice). Through the egress gateway the reply is never opened here: the
+ * extractor parses it into bounded values. Direct (no gateway), the same extractor runs here.
+ */
+export async function executeLlmFacts(options: ExecuteStreamingLlmOptions, answer: GatewayAnswerName): Promise<LlmFactsResult> {
+  const callId = options.callId || 'unknown';
+  const prompt = {
+    userPrompt: options.userPrompt,
+    ...(options.systemPrompt ? { systemPrompt: options.systemPrompt } : {}),
+    model: resolveSummaryModel(options.modelType),
+    ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
+  };
+  if (options.sealedTranscript && !isGatewayLlmEnabled()) {
+    // Never direct to LiteLLM: there is no plaintext transcript here to send.
+    logger.warn(`[${sanitizeForLog(callId)}] ${options.operation}_skipped`, { reason: 'sealed_transcript_needs_gateway' });
+    return { ok: false, reason: 'litellm_credentials_missing' };
+  }
+  try {
+    if (isGatewayLlmEnabled()) {
+      const workspaceId =
+        options.sealedTranscript?.workspaceId ??
+        (options.callId ? (await repositories.calls.findByExternalId(options.callId))?.workspaceId : undefined);
+      if (!workspaceId) {
+        logger.warn(`[${sanitizeForLog(callId)}] ${options.operation}_skipped`, { reason: 'no_workspace' });
+        return { ok: false, reason: 'litellm_credentials_missing' };
+      }
+      const facts = await runLlmOnGatewayForFacts(
+        {
+          ...prompt,
+          operation: options.operation,
+          callId,
+          workspaceId,
+          ...(options.sealedTranscript ? { transcript: options.sealedTranscript.transcript } : {}),
+        },
+        answer,
+      );
+      return { ok: true, facts };
+    }
+    if (!isDirectLlmConfigured()) {
+      logger.warn(`[${sanitizeForLog(callId)}] ${options.operation}_skipped`, { reason: 'litellm_not_configured' });
+      return { ok: false, reason: 'litellm_credentials_missing' };
+    }
+    const content = await runLlmDirect(prompt);
+    const facts = await gatewayAnswerFacts(answer, { status: 200, body: { content }, viaGateway: false }, '');
+    return { ok: true, facts: facts.content ?? {} };
+  } catch (error) {
+    if (options.abortSignal?.aborted) return { ok: false, reason: 'cancelled' };
+    const message = errorMessage(error);
+    logger.warn(`[${sanitizeForLog(callId)}] ${options.operation}_facts_failed`, { error: message });
+    return { ok: false, reason: 'exception', error: message };
+  }
+}
+
+/**
+ * With the transit proxy, the detailed-summary canvas runs on the egress gateway like the
+ * summary, but its reply is decrypted here: the canvas, marked items and notifications are built
+ * from the text (to move to the extractor, as the template choice did: executeLlmFacts).
+ */
+const PLAINTEXT_GATEWAY_OPERATIONS = new Set(['detailed_summary_generation']);
+
+async function runPlaintextOnGateway(options: ExecuteStreamingLlmOptions): Promise<StreamingLlmResult> {
+  const callId = options.callId || 'unknown';
+  try {
+    const workspaceId = (await repositories.calls.findByExternalId(callId))?.workspaceId;
+    if (!workspaceId) {
+      logger.warn(`[${sanitizeForLog(callId)}] ${options.operation}_skipped`, { reason: 'no_workspace' });
+      return { ok: false, reason: 'litellm_credentials_missing' };
+    }
+    const content = await runLlmOnGatewayForPlaintext({
+      operation: options.operation,
+      callId,
+      userPrompt: options.userPrompt,
+      ...(options.systemPrompt ? { systemPrompt: options.systemPrompt } : {}),
+      model: resolveSummaryModel(options.modelType),
+      workspaceId,
+      ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
+      ...(options.canvasRefs ? { canvasRefs: options.canvasRefs } : {}),
+    });
+    await emitFinalDelta(options, content);
+    return { ok: true, content };
+  } catch (error) {
+    if (options.abortSignal?.aborted) return { ok: false, reason: 'cancelled' };
+    const message = errorMessage(error);
+    logger.warn(`[${sanitizeForLog(callId)}] ${options.operation}_gateway_failed`, { engine: 'gateway', error: message });
+    return { ok: false, reason: 'exception', error: `gateway: ${message}` };
+  }
+}
+
+async function runCanvasOnGateway(options: ExecuteStreamingLlmOptions, replyCanvas: SummaryReplyCanvas): Promise<StreamingLlmResult> {
+  const callId = options.callId || 'unknown';
+  try {
+    replyCanvas.sealed = await runLlmOnGatewayForCanvas({
+      operation: options.operation,
+      callId,
+      userPrompt: options.userPrompt,
+      ...(options.systemPrompt ? { systemPrompt: options.systemPrompt } : {}),
+      model: resolveSummaryModel(options.modelType),
+      workspaceId: replyCanvas.workspaceId,
+      ...(options.sealedTranscript ? { transcript: options.sealedTranscript.transcript } : {}),
+      ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
+      ...(options.canvasRefs ? { canvasRefs: options.canvasRefs } : {}),
+      // `sealed` is unset until this call succeeds, so only the canvas and its compose inputs go out.
+      replyCanvas,
+    });
+    return { ok: true, content: '' };
+  } catch (error) {
+    if (options.abortSignal?.aborted) return { ok: false, reason: 'cancelled' };
+    const message = errorMessage(error);
+    logger.warn(`[${sanitizeForLog(callId)}] ${options.operation}_gateway_failed`, { engine: 'gateway', error: message });
+    return { ok: false, reason: 'exception', error: `gateway: ${message}` };
+  }
+}
+
+async function emitFinalDelta(options: ExecuteStreamingLlmOptions, content: string): Promise<void> {
+  if (!options.onDelta) return;
+  try {
+    await options.onDelta(content);
+  } catch (error) {
+    logger.warn(`[${sanitizeForLog(options.callId || 'unknown')}] ${options.operation}_on_delta_failed`, {
+      error: errorMessage(error),
+    });
+  }
 }
 
 // import { Agent, LLMClient, createUserMessage } from '@framework';

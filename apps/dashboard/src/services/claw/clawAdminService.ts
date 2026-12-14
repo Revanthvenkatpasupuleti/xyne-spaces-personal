@@ -1,4 +1,5 @@
 import { CLAW_API_BASE, ClawApiError, clawApiRequest, clawRequest } from './clawRequest';
+import { clawAdminPasskeyHeaders } from './clawDevice';
 import type {
   AdminAccessFlags,
   AdminDateRange,
@@ -10,7 +11,9 @@ import type {
   AuditLogEntry,
   CredentialField,
   McpGlobalCredsDetail,
+  McpEditRequest,
   McpPublishRequest,
+  PlatformAdmin,
   WorkflowGlobalRequest,
 } from './clawAdminTypes';
 
@@ -39,7 +42,12 @@ export async function listPendingRequests(
 export async function getClawAgentBySlug(
   userId: string,
   slug: string,
-): Promise<{ name?: string; spacesAppId: string | null; spacesAppTokenConfigured?: boolean }> {
+): Promise<{
+  id: string;
+  name?: string;
+  spacesAppId: string | null;
+  spacesAppTokenConfigured?: boolean;
+}> {
   return clawApiRequest(`/agents/${encodeURIComponent(slug)}`, { userId });
 }
 
@@ -59,6 +67,25 @@ export async function rejectAgentRequest(
     userId,
     method: 'POST',
     body: JSON.stringify(note ? { note } : {}),
+  });
+}
+
+export function listPlatformAdmins(userId: string): Promise<PlatformAdmin[]> {
+  return clawApiRequest<PlatformAdmin[]>('/admin/roles?role=CLAW_ADMIN', { userId });
+}
+
+export async function grantPlatformAdmin(userId: string, target: string): Promise<void> {
+  await clawApiRequest<unknown>('/admin/roles', {
+    userId,
+    method: 'POST',
+    body: JSON.stringify({ userIdOrEmail: target, role: 'CLAW_ADMIN' }),
+  });
+}
+
+export async function revokePlatformAdmin(userId: string, target: string): Promise<void> {
+  await clawApiRequest<unknown>(`/admin/roles/${encodeURIComponent(target)}?role=CLAW_ADMIN`, {
+    userId,
+    method: 'DELETE',
   });
 }
 
@@ -153,6 +180,29 @@ export async function rejectServerPublish(
   );
 }
 
+export async function listMcpEditRequests(userId: string): Promise<McpEditRequest[]> {
+  return clawApiRequest<McpEditRequest[]>('/servers/edit-requests', { userId });
+}
+
+export async function approveMcpEdit(userId: string, requestId: string): Promise<void> {
+  await clawApiRequest<unknown>(`/servers/edit-requests/${encodeURIComponent(requestId)}/approve`, {
+    userId,
+    method: 'POST',
+  });
+}
+
+export async function rejectMcpEdit(
+  userId: string,
+  requestId: string,
+  note?: string,
+): Promise<void> {
+  await clawApiRequest<unknown>(`/servers/edit-requests/${encodeURIComponent(requestId)}/reject`, {
+    userId,
+    method: 'POST',
+    body: JSON.stringify(note ? { note } : {}),
+  });
+}
+
 export async function listWorkflowGlobalRequests(
   userId: string,
   scope: AdminOrgScope,
@@ -198,6 +248,39 @@ export async function setMcpGlobalFallback(
     method: 'PUT',
     body: JSON.stringify({ allow: allowGlobalFallback }),
   });
+}
+
+/**
+ * The kill switch: a connector switched off resolves no credentials, so no run can call it.
+ * Asks for the admin's passkey (from the click).
+ */
+export async function setMcpServerEnabled(
+  userId: string,
+  type: string,
+  enabled: boolean,
+): Promise<void> {
+  const headers = await clawAdminPasskeyHeaders(
+    enabled ? 'mcp-connector-on' : 'mcp-connector-off',
+    type,
+  );
+  await clawApiRequest<unknown>(`/admin/mcp-servers/${encodeURIComponent(type)}/enabled`, {
+    userId,
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+/**
+ * Deletes every stored credential for a switched-off connector; everyone reconnects after.
+ * Asks for the admin's passkey (from the click).
+ */
+export async function revokeMcpServerCredentials(userId: string, type: string): Promise<void> {
+  const headers = await clawAdminPasskeyHeaders('mcp-connector-revoke', type);
+  await clawApiRequest<unknown>(
+    `/admin/mcp-servers/${encodeURIComponent(type)}/revoke-credentials`,
+    { userId, method: 'POST', headers },
+  );
 }
 
 export async function listCredentialFields(): Promise<Record<string, CredentialField[]>> {
@@ -253,26 +336,18 @@ export async function deleteAgent(userId: string, slug: string): Promise<void> {
   });
 }
 
-export async function createAgentApp(slug: string): Promise<void> {
-  await clawApiRequest<unknown>(`/agents/${encodeURIComponent(slug)}/create-app`, {
-    method: 'POST',
-  });
+/**
+ * Add the agent to the current Spaces workspace and approve its permissions.
+ * The caller must be a Spaces workspace admin and own or administer the agent.
+ */
+/** Ids of the Claw agents added to the current Spaces workspace (claw-auth maps Spaces' agent apps back to agents). */
+export async function listWorkspaceClawAgentIds(): Promise<string[]> {
+  const data = await clawApiRequest<{ agentIds?: string[] }>('/agents/spaces-registrations');
+  return data.agentIds ?? [];
 }
 
-export async function installAgentApp(slug: string): Promise<void> {
-  await clawApiRequest<unknown>(`/agents/${encodeURIComponent(slug)}/install-app`, {
-    method: 'POST',
-  });
-}
-
-export async function configureAgentWebhook(slug: string): Promise<void> {
-  await clawApiRequest<unknown>(`/agents/${encodeURIComponent(slug)}/configure-webhook`, {
-    method: 'POST',
-  });
-}
-
-export async function grantAgentPermissions(slug: string): Promise<void> {
-  await clawApiRequest<unknown>(`/agents/${encodeURIComponent(slug)}/grant-permissions`, {
+export async function registerAgentInSpaces(slug: string): Promise<void> {
+  await clawApiRequest<unknown>(`/agents/${encodeURIComponent(slug)}/register-in-spaces`, {
     method: 'POST',
   });
 }

@@ -5,11 +5,11 @@
  * Delegates to the ExecutionOrchestrator for bot execution.
  */
 
-import { Request, Response } from 'express';
 import { MessageType } from '@xyne/shared';
+import { api } from '@xyne/spec';
+import { ContractError, controller, stream } from '@/framework/api';
 import {
   executionOrchestrator,
-  botCatalog,
   unifiedDMService,
   type BotEvent,
 } from '@/bots/unified/index.js';
@@ -21,238 +21,174 @@ import { messageMetadataService } from '@/services/messageMetadataService';
 const conversationRepository = new ConversationRepository();
 const messageRepository = new MessageRepository();
 
-/**
- * List all available bots
- */
-export async function listBots(req: Request, res: Response): Promise<void> {
-  try {
-    const { scope, q } = req.query;
-
-    let bots;
-
-    if (q && typeof q === 'string') {
-      bots = botCatalog.search(q);
-    } else if (scope && typeof scope === 'string') {
-      bots = botCatalog.getByScope(scope as 'conversation' | 'thread' | 'dm' | 'all');
-    } else {
-      bots = botCatalog.getAll();
-    }
-
-    const botInfos = bots.map((entry) => ({
-      id: entry.definition.id,
-      name: entry.definition.name,
-      email: entry.definition.email,
-      picture: entry.definition.picture,
-      description: entry.definition.description,
-      scope: entry.definition.scope,
-      runtimeType: entry.definition.runtimeType,
-      interactionMode: entry.definition.interactionMode ?? 'execute',
-      dbUserId: entry.dbUserId,
-    }));
-
-    res.json({
-      success: true,
-      data: {
-        bots: botInfos,
-        totalCount: botInfos.length,
-      },
-    });
-  } catch (error) {
-    logger.error('[UnifiedBotController] Error listing bots:', error);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to list bots',
-    });
-  }
-}
+// listBots and getBot are typed routes now (src/api/bots).
 
 /**
- * Get a bot by ID
+ * POST /bots/:botId/chat: chat with a bot in the caller's DM with it (streaming SSE response).
+ * The message is posted in a new conversation, then the bot's events are streamed.
  */
-export async function getBot(req: Request, res: Response): Promise<void> {
-  try {
-    const { botId } = req.params;
-    const entry = botCatalog.getById(botId);
-
-    if (!entry) {
-      res.status(404).json({
-        success: false,
-        error: `Bot not found: ${botId}`,
-      });
-      return;
-    }
-
-    res.json({
-      success: true,
-      data: {
-        id: entry.definition.id,
-        name: entry.definition.name,
-        email: entry.definition.email,
-        picture: entry.definition.picture,
-        description: entry.definition.description,
-        scope: entry.definition.scope,
-        runtimeType: entry.definition.runtimeType,
-        dbUserId: entry.dbUserId,
-      },
-    });
-  } catch (error) {
-    logger.error('[UnifiedBotController] Error getting bot:', error);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to get bot',
-    });
-  }
-}
-
-/**
- * Chat with a bot (streaming SSE response)
- */
-export async function chatWithBot(req: Request, res: Response): Promise<void> {
-  try {
-    const { botId } = req.params;
-    const { message } = req.body;
-    const user = (req as any).user;
+export const chatWithBot = controller(
+  api.bots.chat,
+  {
+    // A missing or empty `message`: the chat's own 400, as before.
+    invalidRequest: () => new ContractError(400, { success: false, error: 'Message is required' }),
+  },
+  async (input) => {
+    const { botId } = input.params;
+    const { message } = input.body;
+    const user = input.user;
 
     if (!user?.id) {
-      res.status(401).json({
+      throw new ContractError(401, {
         success: false,
         error: 'Authentication required',
       });
-      return;
     }
 
-    if (!message || typeof message !== 'string') {
-      res.status(400).json({
-        success: false,
-        error: 'Message is required',
-      });
-      return;
-    }
-
-    // Get or create DM channel
-    const channel = await unifiedDMService.getOrCreateBotDMByBotId(user.id, botId, user.workspaceId);
-    if (!channel) {
-      res.status(404).json({
-        success: false,
-        error: `Bot not found: ${botId}`,
-      });
-      return;
-    }
-
-    // Create conversation for the message
-    const conversation = await conversationRepository.create({
-      channelId: channel.id,
-      createdBy: user.id,
-      initialMessageId: 'temp', // Will be updated after message creation
-    });
-
-    // Create user message
-    const userMessage = await messageRepository.create({
-      conversationId: conversation.conversationId,
-      senderId: user.id,
-      content: message,
-      msgType: MessageType.USER,
-    });
-
-    // Update conversation with the actual initial message ID
-    await conversationRepository.update(conversation.conversationId, {
-      initialMessageId: userMessage.messageId,
-    });
-    await messageMetadataService.syncInitialMessageMd(conversation.conversationId);
-
-    // Set up SSE response
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-
-    // Send message_created event with channelId and conversationId
-    // This is critical for the frontend to know where to navigate
-    const messageCreatedEvent = {
-      type: 'message_created',
-      channelId: channel.id,
-      conversationId: conversation.conversationId,
-      messageId: userMessage.messageId,
-    };
-    res.write(`data: ${JSON.stringify(messageCreatedEvent)}\n\n`);
-
-    // Execute bot
-    const result = await executionOrchestrator.execute({
-      botId,
-      message,
-      channelId: channel.id,
-      conversationId: conversation.conversationId,
-      userMessageId: userMessage.messageId,
-      userId: user.id,
-      userEmail: user.email,
-      userName: user.name,
-    });
-
-    if (result.stream) {
-      // Stream events to client
-      for await (const event of result.stream) {
-        const sseData = formatEventForSSE(event);
-        // Inject channelId and conversationId into done event for navigation
-        if (event.type === 'done') {
-          sseData.channelId = channel.id;
-          sseData.conversationId = conversation.conversationId;
-        }
-        res.write(`data: ${JSON.stringify(sseData)}\n\n`);
-
-        // Check if client disconnected
-        if (res.closed) {
-          break;
-        }
+    let channelId: string;
+    let conversationId: string;
+    let userMessageId: string;
+    try {
+      // Get or create DM channel
+      const channel = await unifiedDMService.getOrCreateBotDMByBotId(user.id, botId, user.workspaceId);
+      if (!channel) {
+        throw new ContractError(404, {
+          success: false,
+          error: `Bot not found: ${botId}`,
+        });
       }
-    }
 
-    // Send done signal
-    res.write('data: [DONE]\n\n');
-    res.end();
-  } catch (error) {
-    logger.error('[UnifiedBotController] Error chatting with bot:', error);
+      // Create conversation for the message
+      const conversation = await conversationRepository.create({
+        channelId: channel.id,
+        createdBy: user.id,
+        initialMessageId: 'temp', // Will be updated after message creation
+      });
 
-    // If headers not sent, send error response
-    if (!res.headersSent) {
-      res.status(500).json({
+      // Create user message
+      const userMessage = await messageRepository.create({
+        conversationId: conversation.conversationId,
+        senderId: user.id,
+        content: message,
+        msgType: MessageType.USER,
+      });
+
+      // Update conversation with the actual initial message ID
+      await conversationRepository.update(conversation.conversationId, {
+        initialMessageId: userMessage.messageId,
+      });
+      await messageMetadataService.syncInitialMessageMd(conversation.conversationId);
+
+      channelId = channel.id;
+      conversationId = conversation.conversationId;
+      userMessageId = userMessage.messageId;
+    } catch (error) {
+      if (error instanceof ContractError) throw error;
+      logger.error('[UnifiedBotController] Error chatting with bot:', error);
+      throw new ContractError(500, {
         success: false,
         error: 'Failed to chat with bot',
       });
-    } else {
-      // Headers already sent, write error as SSE
-      res.write(`data: ${JSON.stringify({ type: 'error', error: 'Internal server error' })}\n\n`);
-      res.end();
     }
-  }
-}
+
+    return stream(async (res) => {
+      try {
+        // Set up SSE response
+        res.setHeader('Content-Type', 'text/event-stream');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Connection', 'keep-alive');
+
+        // Send message_created event with channelId and conversationId
+        // This is critical for the frontend to know where to navigate
+        const messageCreatedEvent = {
+          type: 'message_created',
+          channelId,
+          conversationId,
+          messageId: userMessageId,
+        };
+        res.write(`data: ${JSON.stringify(messageCreatedEvent)}\n\n`);
+
+        // Execute bot
+        const result = await executionOrchestrator.execute({
+          botId,
+          message,
+          channelId,
+          conversationId,
+          userMessageId,
+          userId: user.id,
+          userEmail: user.email,
+          userName: user.name,
+        });
+
+        if (result.stream) {
+          // Stream events to client
+          for await (const event of result.stream) {
+            const sseData = formatEventForSSE(event);
+            // Inject channelId and conversationId into done event for navigation
+            if (event.type === 'done') {
+              sseData.channelId = channelId;
+              sseData.conversationId = conversationId;
+            }
+            res.write(`data: ${JSON.stringify(sseData)}\n\n`);
+
+            // Check if client disconnected
+            if (res.closed) {
+              break;
+            }
+          }
+        }
+
+        // Send done signal
+        res.write('data: [DONE]\n\n');
+        res.end();
+      } catch (error) {
+        logger.error('[UnifiedBotController] Error chatting with bot:', error);
+
+        // If headers not sent, send error response
+        if (!res.headersSent) {
+          res.status(500).json({
+            success: false,
+            error: 'Failed to chat with bot',
+          });
+        } else {
+          // Headers already sent, write error as SSE
+          res.write(`data: ${JSON.stringify({ type: 'error', error: 'Internal server error' })}\n\n`);
+          res.end();
+        }
+      }
+    });
+  },
+);
 
 /**
  * Execute/trigger a bot (async queue-based execution)
+ * POST /api/bots/:botId/execute
  */
-export async function executeBot(req: Request, res: Response): Promise<void> {
+export const executeBot = controller(api.bots.execute, async (input) => {
   try {
-    const { botId } = req.params;
-    const { channelId, conversationId, parameters } = req.body;
-    const user = (req as any).user;
+    const { botId } = input.params;
+    const channelId = input.body?.channelId;
+    const conversationId = input.body?.conversationId;
+    const parameters = input.body?.parameters as Record<string, any> | undefined;
+    const user = input.user;
 
     if (!user?.id) {
-      res.status(401).json({
+      throw new ContractError(401, {
         success: false,
         error: 'Authentication required',
       });
-      return;
     }
 
     if (!channelId || !conversationId) {
-      res.status(400).json({
+      throw new ContractError(400, {
         success: false,
         error: 'channelId and conversationId are required',
       });
-      return;
     }
 
     // Create a trigger message
     const triggerMessage = await messageRepository.create({
-      conversationId,
+      conversationId: conversationId as string,
       senderId: user.id,
       content: parameters?.message || `@${botId}`,
       msgType: MessageType.USER,
@@ -262,8 +198,8 @@ export async function executeBot(req: Request, res: Response): Promise<void> {
     const result = await executionOrchestrator.execute({
       botId,
       message: parameters?.message || '',
-      channelId,
-      conversationId,
+      channelId: channelId as string,
+      conversationId: conversationId as string,
       userMessageId: triggerMessage.messageId,
       userId: user.id,
       userEmail: user.email,
@@ -271,24 +207,25 @@ export async function executeBot(req: Request, res: Response): Promise<void> {
       parameters,
     });
 
-    res.json({
-      success: true,
+    return {
+      success: true as const,
       data: {
         executionId: triggerMessage.messageId,
         botId,
         channelId,
-        conversationId,
-        status: result.isStreaming ? 'streaming' : 'queued',
+        conversationId: conversationId as string,
+        status: result.isStreaming ? ('streaming' as const) : ('queued' as const),
       },
-    });
+    };
   } catch (error) {
+    if (error instanceof ContractError) throw error;
     logger.error('[UnifiedBotController] Error executing bot:', error);
-    res.status(500).json({
+    throw new ContractError(500, {
       success: false,
       error: 'Failed to execute bot',
     });
   }
-}
+});
 
 /**
  * Format BotEvent for SSE response
@@ -317,6 +254,10 @@ function formatEventForSSE(event: BotEvent): Record<string, unknown> {
         toolName: event.toolName,
         messageId: event.messageId,
       };
+
+    case 'sealed_content':
+      // The reply is stored sealed; the client gets the message through Zero, never its text here.
+      return { type: 'sealed_content', messageId: event.messageId };
 
     case 'message_created':
       return {

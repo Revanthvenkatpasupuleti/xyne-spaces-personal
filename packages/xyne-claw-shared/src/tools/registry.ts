@@ -22,7 +22,6 @@ import * as webSearch from "./web-search/index.js";
 import * as deepResearch from "./deep-research/index.js";
 import * as generateImage from "./generate-image/index.js";
 import * as fillPdfForm from "./fill-pdf-form/index.js";
-import * as getAgentRuns from "./get-agent-runs/index.js";
 import * as postmanSbx from "./postman-sbx/index.js";
 import * as todo from "./todo/index.js";
 import * as orchestrator from "./orchestrator/index.js";
@@ -250,7 +249,6 @@ register(sandbox.sandboxDeliverFiles);
 register(sandbox.sandboxDestroy);
 register(sandbox.sandboxRepoSetup);
 register(sandbox.sandboxListProfiles);
-register(sandbox.sdlcRepositoryAccess);
 register(sandbox.gitRead);
 register(videoExplainer.createVideoExplainer);
 register(recordSkill.analyzeSkillRecording);
@@ -267,9 +265,4 @@ export function getAllCustomTools(): ToolDefinition[] {
 /** Get a custom tool by slug */
 export function getCustomTool(slug: string): ToolDefinition | undefined {
   return CUSTOM_TOOLS[slug];
-}
-
-/** Get all custom tools matching a source prefix (e.g., "custom:sandbox") */
-export function getToolsBySource(source: string): ToolDefinition[] {
-  return Object.values(CUSTOM_TOOLS).filter((t) => t.source === source);
 }

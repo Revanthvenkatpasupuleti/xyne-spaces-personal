@@ -8,9 +8,11 @@ import { Prisma, type Call, type CallParticipant } from '@prisma/client';
 import { CallOrigin, CallRingNotification, CallStatus, CallType, InvitationResponse, MeetingStatus, RingStatus,  MessageArtifactStatus } from '@xyne/shared';
 import { repositories } from './index';
 import { logger } from '@/utils/logger';
+import { config } from '@/config/env';
 import { messageMetadataService } from '@/services/messageMetadataService';
 import { callEncryptionService } from '@/services/callEncryptionService';
 import type { CallParticipantMetadata } from '@xyne/shared';
+import type { UnreadableString } from '@xyne/spec';
 import { normalizeEmailList } from '@/utils/email';
 import { CALENDAR_CALL_ORIGINS } from '@/utils/callTypeUtils';
 import { CallVespaFeedSource, queueCallVespaDelete, queueCallVespaFeed } from '@/services/callVespaQueue';
@@ -29,6 +31,7 @@ import { handleParticipantLeaveTx } from '@/bypassAcl/transactions/callRepositor
 import { handleRoomFinishedTx } from '@/bypassAcl/transactions/callRepository';
 import { createLobbyRequestTx } from '@/bypassAcl/transactions/callRepository';
 import { externalJoinTx } from '@/bypassAcl/transactions/callRepository';
+import type { DbCall, DbTx } from '@/database/db';
 
 export type { Call, CallParticipant };
 
@@ -39,10 +42,12 @@ const MIN_CALL_DURATION_FOR_AI_SECONDS = 30;
 export const scheduledCallPillContent = (senderName: string): string =>
   `${senderName} scheduled a call`;
 
-/** The call fields a pill card renders. Kept on the message, refreshed on every change. */
+/**
+ * The call fields a pill card renders. Kept on the message, refreshed on every change. No title:
+ * it is sealed and a JSON column cannot hold it; the card reads it from the call by id.
+ */
 interface ScheduledCallPillSnapshot {
   id: string;
-  title: string | null;
   startsAt: Date | null;
   endsAt: Date | null;
   status: string;
@@ -59,7 +64,6 @@ export const scheduledCallPillMetadata = (
   call: {
     // Internal id: the Calls screen and the summary route both key on it, not externalId.
     id: snapshot.id,
-    title: snapshot.title,
     startsAt: snapshot.startsAt ? snapshot.startsAt.getTime() : null,
     endsAt: snapshot.endsAt ? snapshot.endsAt.getTime() : null,
     status: snapshot.status,
@@ -146,7 +150,7 @@ export type CallEncryptionState = {
   keyVersion?: number;
 };
 
-export const getCallIntent = (call: Pick<Call, 'metadata'>): CallIntent | undefined =>
+export const getCallIntent = (call: Pick<DbCall, 'metadata'>): CallIntent | undefined =>
   (call.metadata as CallMetadata | null)?.intent;
 
 /** A PENDING row older than this with no participant is swept to CANCELLED. */
@@ -199,7 +203,10 @@ export interface CallAdminListFilters {
   participantUserId?: string;
   statuses?: CallStatus[];
   callTypes?: CallType[];
-  /** Case-insensitive title match, or an exact externalId. */
+  /**
+   * Case-insensitive title match, or an exact externalId. With DB encryption on, calls.title is
+   * ciphertext (encrypted_field_configs) and cannot be filtered on: externalId only.
+   */
   search?: string;
   /** Matches Call.metadata.detailedSummaryStatus; "ready" also takes a canvas with no status. */
   summaryStatuses?: Array<'pending' | 'ready' | 'failed'>;
@@ -232,7 +239,7 @@ export interface CreateCallWithParticipantsInput {
 }
 
 export class CallRepository {
-  async findByExternalId(externalId: string): Promise<Call | null> {
+  async findByExternalId(externalId: string): Promise<DbCall | null> {
     const result = await DatabaseClient.getInstance().call.findUnique({
       where: { externalId }
     });
@@ -248,7 +255,7 @@ export class CallRepository {
   }
 
   /** ACTIVE, or PENDING and recent enough that a second /initiate should join it. */
-  async findActiveCallByChannelId(channelId: string): Promise<Call | null> {
+  async findActiveCallByChannelId(channelId: string): Promise<DbCall | null> {
     const result = await DatabaseClient.getInstance().call.findFirst({
       where: {
         channelId,
@@ -266,7 +273,7 @@ export class CallRepository {
   async findActiveCallByChannelIdAndConversationId(
     channelId: string,
     conversationId: string
-  ): Promise<Call | null> {
+  ): Promise<DbCall | null> {
     const result = await DatabaseClient.getInstance().call.findFirst({
       where: {
         channelId,
@@ -302,7 +309,7 @@ export class CallRepository {
     intent: CallIntent;
     e2ee?: CallEncryptionState;
     now: Date;
-  }): Promise<Call> {
+  }): Promise<DbCall> {
     const { id, externalId, workspaceId, createdByUserId, channelId, callType, callOrigin, roomLink, intent, e2ee, now } = params;
     const metadata: CallMetadata = {
       intent,
@@ -340,7 +347,7 @@ export class CallRepository {
     return count > 0;
   }
 
-  async findStalePendingCalls(take: number, createdBefore: Date): Promise<Call[]> {
+  async findStalePendingCalls(take: number, createdBefore: Date): Promise<DbCall[]> {
     return DatabaseClient.getInstance().call.findMany({
       where: {
         status: CallStatus.PENDING,
@@ -355,7 +362,7 @@ export class CallRepository {
    * Used when a participant tries to join via an old series link so we can
    * redirect them to the currently-live instance instead.
    */
-  async findActiveCallByRecurringSeriesId(recurringSeriesId: string): Promise<Call | null> {
+  async findActiveCallByRecurringSeriesId(recurringSeriesId: string): Promise<DbCall | null> {
     return await DatabaseClient.getInstance().call.findFirst({
       where: {
         recurringSeriesId,
@@ -374,7 +381,7 @@ export class CallRepository {
    */
   async findCurrentOrNextScheduledCallByRecurringSeriesId(
     recurringSeriesId: string
-  ): Promise<Call | null> {
+  ): Promise<DbCall | null> {
     return await DatabaseClient.getInstance().call.findFirst({
       where: {
         recurringSeriesId,
@@ -387,7 +394,7 @@ export class CallRepository {
     });
   }
 
-  async findAllActiveCalls(take: number): Promise<Call[]> {
+  async findAllActiveCalls(take: number): Promise<DbCall[]> {
     const result = await DatabaseClient.getInstance().call.findMany({
       where: {
         status: CallStatus.ACTIVE,
@@ -407,7 +414,7 @@ export class CallRepository {
     skip: number;
     take: number;
     orderByUpdatedAt: boolean;
-  }): Promise<Array<Pick<Call, 'id'>>> {
+  }): Promise<Array<Pick<DbCall, 'id'>>> {
     const { where, skip, take, orderByUpdatedAt } = options;
 
     return await DatabaseClient.getInstance().call.findMany({
@@ -427,7 +434,7 @@ export class CallRepository {
   async findStaleScheduledCalls(
     take: number,
     excludeOrigins?: CallOrigin[],
-  ): Promise<Call[]> {
+  ): Promise<DbCall[]> {
     return DatabaseClient.getInstance().call.findMany({
       where: {
         status: CallStatus.SCHEDULED,
@@ -447,7 +454,7 @@ export class CallRepository {
    * recording (which re-publishes 'pending' and bumps updatedAt) is not swept
    * on the next cycle.
    */
-  async findStalePendingSummaryCalls(take: number, staleBefore: Date): Promise<Call[]> {
+  async findStalePendingSummaryCalls(take: number, staleBefore: Date): Promise<DbCall[]> {
     return DatabaseClient.getInstance().call.findMany({
       where: {
         endedAt: { lt: staleBefore },
@@ -459,7 +466,7 @@ export class CallRepository {
     });
   }
 
-  async update(id: string, data: UpdateCallInput): Promise<Call> {
+  async update(id: string, data: UpdateCallInput): Promise<DbCall> {
     const client = DatabaseClient.getInstance();
     const result = await client.call.update({
       where: { id },
@@ -513,7 +520,7 @@ export class CallRepository {
    * shared end-of-call paths without altering their behavior.
    */
   async syncArtifactLifecycle(
-    tx: Prisma.TransactionClient,
+    tx: DbTx,
     call: {
       id: string;
       externalId: string;
@@ -561,7 +568,7 @@ export class CallRepository {
    * endedAt (webhook race) never triggers the duration skip.
    */
   async getPostCallAiSkipReason(
-    call: Pick<Call, 'id' | 'startedAt' | 'endedAt'>,
+    call: Pick<DbCall, 'id' | 'startedAt' | 'endedAt'>,
   ): Promise<{
     reason: 'single_joined_participant' | 'call_too_short' | null;
     joinedCount: number;
@@ -603,24 +610,24 @@ export class CallRepository {
     queueCallVespaFeed(callId, { source: CallVespaFeedSource.CallRepositoryUpdate });
   }
 
-  async findById(id: string): Promise<Call | null> {
+  async findById(id: string): Promise<DbCall | null> {
     const result = await DatabaseClient.getInstance().call.findUnique({
       where: { id }
     });
     return result;
   }
 
-  async findByUserAndType(userId: string, callType: CallType): Promise<Call[]>;
+  async findByUserAndType(userId: string, callType: CallType): Promise<DbCall[]>;
   async findByUserAndType(
     userId: string,
     callType: CallType,
     options: { limit: number; cursor?: { startedAt: Date; id: string } }
-  ): Promise<{ calls: Call[]; nextCursor: { startedAt: Date; id: string } | null }>;
+  ): Promise<{ calls: DbCall[]; nextCursor: { startedAt: Date; id: string } | null }>;
   async findByUserAndType(
     userId: string,
     callType: CallType,
     options?: { limit: number; cursor?: { startedAt: Date; id: string } }
-  ): Promise<Call[] | { calls: Call[]; nextCursor: { startedAt: Date; id: string } | null }> {
+  ): Promise<DbCall[] | { calls: DbCall[]; nextCursor: { startedAt: Date; id: string } | null }> {
     const where: Prisma.CallWhereInput = {
       createdByUserId: userId,
       callType,
@@ -665,7 +672,7 @@ export class CallRepository {
   async findForAdminList(
     filters: CallAdminListFilters,
     options: { limit: number; cursor?: { startedAt: Date; id: string } },
-  ): Promise<{ calls: Call[]; nextCursor: { startedAt: Date; id: string } | null }> {
+  ): Promise<{ calls: DbCall[]; nextCursor: { startedAt: Date; id: string } | null }> {
     const conditions: Prisma.CallWhereInput[] = [
       { workspaceId: filters.workspaceId },
       // Calendar-imported calls belong to that calendar, not Xyne, so there is nothing here to repair.
@@ -683,13 +690,18 @@ export class CallRepository {
     if (filters.statuses?.length) conditions.push({ status: { in: filters.statuses } });
     if (filters.callTypes?.length) conditions.push({ callType: { in: filters.callTypes } });
     if (filters.search) {
-      // Support pastes a call id as often as a title, so match either.
-      conditions.push({
-        OR: [
-          { title: { contains: filters.search, mode: 'insensitive' } },
-          { externalId: filters.search },
-        ],
-      });
+      // Support pastes a call id as often as a title, so match either. An encrypted title
+      // can't be searched in SQL (the DB extension refuses it), so then only the id matches.
+      conditions.push(
+        config.enc.enableDbEncryption
+          ? { externalId: filters.search }
+          : {
+              OR: [
+                { title: { contains: filters.search, mode: 'insensitive' } },
+                { externalId: filters.search },
+              ],
+            },
+      );
     }
     if (filters.summaryStatuses?.length) {
       conditions.push({
@@ -856,7 +868,7 @@ export class CallRepository {
     participantId: string,
     meetingStatus: MeetingStatus,
     respondedAt: Date,
-    tx: Prisma.TransactionClient,
+    tx: DbTx,
   ): Promise<CallParticipant> {
     const participant = await tx.callParticipant.update({
       where: { id: participantId },
@@ -905,7 +917,7 @@ export class CallRepository {
    */
   async createCallWithParticipants(
     params: CreateCallWithParticipantsInput,
-    tx: Prisma.TransactionClient,
+    tx: DbTx,
   ): Promise<{ callId: string; participantUserIds: string[] }> {
     const workspaceId = await repositories.channels.getWorkspaceId(params.channelId);
     // Encryption is decided here, once; joins only read it back from the row.
@@ -1003,7 +1015,7 @@ export class CallRepository {
    */
   async findLatestSeriesParticipantUserIds(
     seriesId: string,
-    tx: Prisma.TransactionClient,
+    tx: DbTx,
   ): Promise<string[] | undefined> {
     const sibling = await tx.call.findFirst({
       where: { recurringSeriesId: seriesId },
@@ -1056,7 +1068,7 @@ export class CallRepository {
     id: string;
     externalId: string;
     workspaceId: string;
-    title: string | null;
+    title: UnreadableString | null;
     description: string | null;
     status: string;
     callOrigin: string;
@@ -1175,7 +1187,7 @@ export class CallRepository {
    */
   async getJoinedParticipants(
     callId: string,
-    tx: Prisma.TransactionClient
+    tx: DbTx
   ): Promise<{ participants: Array<{ userId: string; userName: string }>; totalCount: number }> {
     // Use the utility methods
     const joinedParticipants = await this.getLeftParticipants(callId, 3, tx);
@@ -1208,7 +1220,7 @@ export class CallRepository {
   async markAllParticipantsAsLeft(
     callId: string,
     leftAt: Date,
-    tx?: Prisma.TransactionClient
+    tx?: DbTx
   ): Promise<void> {
     const client = tx || DatabaseClient.getInstance();
     await client.callParticipant.updateMany({
@@ -1278,7 +1290,7 @@ export class CallRepository {
   async getLeftParticipants(
     callId: string,
     limit: number,
-    tx: Prisma.TransactionClient
+    tx: DbTx
   ): Promise<Array<{ userId: string; displayName: string | null; isExternal: boolean }>> {
     return await tx.callParticipant.findMany({
       where: {
@@ -1303,7 +1315,7 @@ export class CallRepository {
    */
   async countLeftParticipants(
     callId: string,
-    tx: Prisma.TransactionClient
+    tx: DbTx
   ): Promise<number> {
     return await tx.callParticipant.count({
       where: {
@@ -1325,7 +1337,7 @@ export class CallRepository {
       userId: string;
       leftAt: Date;
     }
-  ): Promise<{ shouldEndCall: boolean; messageUpdated: boolean; call: Call | null }> {
+  ): Promise<{ shouldEndCall: boolean; messageUpdated: boolean; call: DbCall | null }> {
     const { callExternalId, userId, leftAt } = params;
 
     const result = await handleParticipantLeaveTx(callExternalId, userId, this, leftAt);
@@ -1345,7 +1357,7 @@ export class CallRepository {
       callExternalId: string;
       endedAt: Date;
     }
-  ): Promise<{ shouldEndCall: boolean; messageUpdated: boolean; call: Call | null }> {
+  ): Promise<{ shouldEndCall: boolean; messageUpdated: boolean; call: DbCall | null }> {
     const { callExternalId, endedAt } = params;
 
     const result = await handleRoomFinishedTx(callExternalId, endedAt, this);
@@ -1367,7 +1379,7 @@ export class CallRepository {
    */
   private async getCallWorkspaceId(
     callId: string,
-    tx?: Prisma.TransactionClient,
+    tx?: DbTx,
   ): Promise<string> {
     const client = tx ?? DatabaseClient.getInstance();
     return resolveWorkspaceIdFromModel(client, 'call', { id: callId });
@@ -1387,7 +1399,7 @@ export class CallRepository {
    * Returns the fresh call record after the update.
    */
   async activateScheduledCall(params: {
-    call: Call;
+    call: DbCall;
     initiatorName: string;
     now: Date;
     workspaceId?: string;
@@ -1411,7 +1423,7 @@ export class CallRepository {
   }
 
   /**
-   * Rewrite a call's pill message with its current title, time and status.
+   * Rewrite a call's pill message with its current time and status (the title is read by id).
    *
    * Every path that changes one of those has to call this, or the card goes stale —
    * see queueScheduledCallPillSync for the fire-and-forget wrapper most callers use.
@@ -1425,7 +1437,6 @@ export class CallRepository {
       select: {
         id: true,
         externalId: true,
-        title: true,
         startsAt: true,
         endsAt: true,
         status: true,
@@ -1510,9 +1521,9 @@ export class CallRepository {
       agentName?: string;
       dispatchStatus?: string;
       /** The PENDING row /initiate wrote. When set, it is activated in place instead of a new row being created. */
-      pendingCall?: Call;
+      pendingCall?: DbCall;
     }
-  ): Promise<{ call: Call; invitedParticipantIds: string[] }> {
+  ): Promise<{ call: DbCall; invitedParticipantIds: string[] }> {
     const {
       callId,
       roomName,
@@ -1675,10 +1686,10 @@ export class CallRepository {
   async findSummaryCanvas(
     canvasId: string,
     workspaceId: string | null
-  ): Promise<{ id: string; content: Prisma.JsonValue } | null> {
+  ): Promise<{ id: string; workspaceId: string; content: Prisma.JsonValue } | null> {
     return DatabaseClient.getInstance().canvas.findFirst({
       where: { id: canvasId, ...(workspaceId ? { workspaceId } : {}) },
-      select: { id: true, content: true },
+      select: { id: true, workspaceId: true, content: true },
     });
   }
 
@@ -1776,7 +1787,7 @@ export class CallRepository {
     externalInvitees?: string[];
     summaryTemplateId?: string | null;
     ringNotification?: CallRingNotification | null;
-  }): Promise<Call> {
+  }): Promise<DbCall> {
     const { callId, title, startsAt, endsAt, channelId, addUserIds, removeUserIds, invitedByUserId, metadata, callUpdatesChannel, externalInvitees, summaryTemplateId, ringNotification } = params;
     const db = DatabaseClient.getInstance();
 
@@ -1796,7 +1807,7 @@ export class CallRepository {
    * Never exposes internal id, channelId, createdByUserId, etc.
    */
   async getPublicCallInfo(externalId: string): Promise<{
-    title: string | null;
+    title: UnreadableString | null;
     callType: CallType;
     status: CallStatus;
     callId: string;
@@ -2106,14 +2117,14 @@ export class CallRepository {
     }));
   }
 
-  async findByExternalIdSelect(
+  async findByExternalIdSelect<const S extends Prisma.CallSelect>(
     externalId: string,
-    select: Prisma.CallSelect,
-  ): Promise<Record<string, unknown> | null> {
-    return DatabaseClient.getInstance().call.findUnique({
-      where: { externalId },
-      select,
-    }) as Promise<Record<string, unknown> | null>;
+    select: S,
+  ): Promise<DbCall<{ select: S }> | null> {
+    // The sealed client's findUnique is too deep for a generic select here; the row type comes
+    // from DbCall instead, which seals the selected columns.
+    const findUnique = DatabaseClient.getInstance().call.findUnique as (args: unknown) => Promise<unknown>;
+    return findUnique({ where: { externalId }, select }) as Promise<DbCall<{ select: S }> | null>;
   }
 
   async findExternalCalendarCalls(params: {

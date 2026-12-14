@@ -14,11 +14,14 @@
  *   - xyne-claw-auth `/run` forwarding strips them before sending to xyne-claw.
  */
 export const PLATFORM_ONLY_CONFIG_KEYS: ReadonlySet<string> = new Set<string>([
-  "XYNE_CLAW_S2S_KEY",
   "XYNE_CLAW_AUTH_URL",
   "CLAW_AUTH_URL",
   "KATA_ROUTER_URL",
   "KATA_NAMESPACE",
+  // Which template a sandbox with no profile starts on. If an agent's config could set it, the agent
+  // could start a sandbox on any template's disk (another profile's code) with no profile, so with
+  // no signed repo list and no check of that disk. A profile's own template comes from the profile.
+  "KATA_TEMPLATE",
   "SSH_KEY_PATH",
   "LITELLM_URL",
   "LITELLM_BASE_URL",

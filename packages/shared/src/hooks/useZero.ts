@@ -19,9 +19,11 @@ import {
   getClientManifest,
   refetchClientManifest,
 } from '../crypto/client-manifest.js';
-import { findMutatorRule } from '../crypto/manifest-encrypt.js';
+import { clientEncryptsField, findMutatorRule } from '../crypto/manifest-encrypt.js';
+import { isSyncEncryptionInstalled } from '../crypto/sync-decrypt.js';
 import type { TransitKeyring } from '../crypto/keyring.js';
 import { validateQueryWhereClause } from '../zero/query-validation.js';
+import { registerLocalArgs } from '../zero/localMutationArgs.js';
 import { wasInterrupted } from './metricValidity.js';
 import { trackMutationStart, trackMutationSettled } from './pendingMutations.js';
 
@@ -41,44 +43,6 @@ export const useInstrumentation = (): Instrumentation => useContext(Instrumentat
 interface RunOptionsWithName {
   queryName?: string;
   [key: string]: unknown;
-}
-
-async function encryptMutationArgs(
-  args: ReadonlyJSONValue | undefined,
-  keyring: TransitKeyring,
-  metrics: MetricsRecorder,
-  mutationName: string,
-): Promise<ReadonlyJSONValue | undefined> {
-  if (!args || typeof args !== 'object' || Array.isArray(args)) {
-    return args;
-  }
-  const record = args as Record<string, ReadonlyJSONValue>;
-  let modified = false;
-  const copy: Record<string, ReadonlyJSONValue> = {};
-  let encryptedCount = 0;
-
-  for (const [fieldName, value] of Object.entries(record)) {
-    if (typeof value === 'string' && value.length > 0) {
-      const startTime = performance.now();
-      copy[fieldName] = await encryptField(value, keyring);
-      const duration = performance.now() - startTime;
-      metrics.recordLatency('crypto.encrypt.field', duration, {
-        mutation: mutationName,
-        field: fieldName,
-      });
-      metrics.incrementCounter('crypto.encrypt.operations', {
-        mutation: mutationName,
-        status: 'success',
-      });
-      modified = true;
-      encryptedCount++;
-    }
-  }
-
-  if (!modified) {
-    return args;
-  }
-  return { ...record, ...copy };
 }
 
 async function decryptQueryResult(
@@ -125,45 +89,6 @@ async function decryptQueryResult(
   }
   return result;
 }
-
-const decryptArgs = async (
-  args: ReadonlyJSONValue | undefined,
-  keyring: TransitKeyring | null,
-  metrics: MetricsRecorder,
-  mutationName: string,
-): Promise<ReadonlyJSONValue | undefined> => {
-  if (!keyring || !args) return args;
-  if (typeof args === 'object' && args !== null) {
-    const decrypted: Record<string, unknown> = {};
-    for (const [k, value] of Object.entries(args)) {
-      if (typeof value === 'string' && value.startsWith('ENC:')) {
-        const startTime = performance.now();
-        try {
-          decrypted[k] = await decryptField(value, keyring);
-          const duration = performance.now() - startTime;
-          metrics.recordLatency('crypto.decrypt.args', duration, {
-            mutation: mutationName,
-            field: k,
-          });
-          metrics.incrementCounter('crypto.decrypt.args.operations', {
-            mutation: mutationName,
-            status: 'success',
-          });
-        } catch {
-          metrics.incrementCounter('crypto.decrypt.args.operations', {
-            mutation: mutationName,
-            status: 'error',
-          });
-          decrypted[k] = value;
-        }
-      } else {
-        decrypted[k] = value;
-      }
-    }
-    return decrypted as ReadonlyJSONValue;
-  }
-  return args;
-};
 
 export function useZero(): Zero {
   const originalZero = useOriginalZero();
@@ -264,13 +189,36 @@ export function useZero(): Zero {
               });
           };
 
-          // Mutators with a manifest rule: encrypt only the rule's client fields and say which
-          // manifest did it; the local (optimistic) run keeps the plaintext args.
-          if (keyring && apiClientEncryptionEnabled && getClientManifest() && findMutatorRule(getClientManifest()!, mutationName)) {
+          const encryptsArgs =
+            keyring && apiClientEncryptionEnabled && getClientManifest() && findMutatorRule(getClientManifest()!, mutationName);
+          // Exactly one place encrypts the args: the sync socket where it is installed (dashboard),
+          // this hook otherwise (mobile).
+          const socketEncryptsArgs = Boolean(encryptsArgs) && isSyncEncryptionInstalled();
+          const hookEncryptsArgs = Boolean(encryptsArgs) && !socketEncryptsArgs;
+
+          // The sync socket encrypts the args of mutations that have a manifest rule as the frame
+          // is sent, so the mutation goes to Zero at once with its plaintext args. A manifest
+          // published since this tab fetched its own is rejected with ENC_MANIFEST_STALE (the
+          // mutation is rolled back): refetch it and send once more, as the REST interceptor does for a 409.
+          if (socketEncryptsArgs) {
+            const request = mutationRequest as Parameters<Zero['mutate']>[0];
+            const first = target.mutate(request);
+            const server = first.server.then(async serverResult => {
+              if (!JSON.stringify(serverResult ?? null).includes(CLIENT_MANIFEST_STALE_CODE)) {
+                return serverResult;
+              }
+              if (!(await refetchClientManifest())) return serverResult;
+              return target.mutate(request).server;
+            });
+            const result = { client: first.client, server } as PromiseWithServerResult;
+            handleCompletion(result);
+            return result;
+          }
+
+          // Encrypt the fields the rule has the client encrypt (clientEncryptsField) here; the local
+          // (optimistic) run of this mutation keeps its plaintext args.
+          if (hookEncryptsArgs && keyring) {
             const plainArgs = mutationRequest.args;
-            const originalFn = originalMutator.fn;
-            (originalMutator as { fn: (options: unknown) => Promise<unknown> }).fn = (options: unknown) =>
-              originalFn({ ...(options as Record<string, unknown>), args: plainArgs } as Parameters<typeof originalFn>[0]);
 
             // Encrypts with the manifest held right now and sends.
             const send = async () => {
@@ -280,18 +228,25 @@ export function useZero(): Zero {
               let args: Record<string, ReadonlyJSONValue> = record;
               if (manifest && rule) {
                 args = { ...record };
-                for (const [field, fieldRule] of Object.entries(rule.fields)) {
-                  const value = record[field];
-                  if (fieldRule.client && typeof value === 'string' && value.length > 0) {
+                for (const [field, value] of Object.entries(record)) {
+                  if (clientEncryptsField(rule, field) && typeof value === 'string' && value.length > 0) {
                     args[field] = await encryptField(value, keyring);
                   }
                 }
               }
-              return target.mutate({
-                ...mutationRequest,
-                args: args as TArgs,
-                mutator: originalMutator,
-              } as Parameters<Zero['mutate']>[0]);
+              const release = registerLocalArgs(originalMutator, args, plainArgs);
+              try {
+                const sent = target.mutate({
+                  ...mutationRequest,
+                  args: args as TArgs,
+                  mutator: originalMutator,
+                } as Parameters<Zero['mutate']>[0]);
+                void sent.server.then(release, release);
+                return sent;
+              } catch (error) {
+                release();
+                throw error;
+              }
             };
 
             // A manifest published since this tab fetched its own is rejected with
@@ -312,43 +267,6 @@ export function useZero(): Zero {
               client: deferredResult.then(r => r.client),
               server,
             } as PromiseWithServerResult;
-            handleCompletion(result);
-            return result;
-          }
-
-          if (keyring && clientEncryptionEnabled) {
-            const originalFn = originalMutator.fn;
-            (originalMutator as { fn: (options: unknown) => Promise<unknown> }).fn = async (options: unknown) => {
-              const decryptedArgs = await decryptArgs(
-                (options as { args?: ReadonlyJSONValue }).args,
-                keyring,
-                metrics,
-                mutationName,
-              );
-              return originalFn({
-                ...(options as Record<string, unknown>),
-                args: decryptedArgs,
-              } as Parameters<typeof originalFn>[0]);
-            };
-
-            const deferredResult = encryptMutationArgs(
-              mutationRequest.args,
-              keyring,
-              metrics,
-              mutationName,
-            ).then(encryptedArgs =>
-                target.mutate({
-                  ...mutationRequest,
-                  args: encryptedArgs as TArgs,
-                  mutator: originalMutator,
-                } as Parameters<Zero['mutate']>[0]),
-              );
-
-            const result = {
-              client: deferredResult.then(r => r.client),
-              server: deferredResult.then(r => r.server),
-            } as PromiseWithServerResult;
-
             handleCompletion(result);
             return result;
           }

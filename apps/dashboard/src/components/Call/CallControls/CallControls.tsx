@@ -42,6 +42,7 @@ import { useShortcutById, useShortcut } from '../../../shortcuts';
 import { InvitationResponse, type Call, type RecordingType } from '@xyne/shared';
 import { RecordingButton } from './RecordingButton';
 import { MarkMomentButton } from './MarkMomentButton';
+import { ColleagueControl } from './ColleagueControl';
 import {
   buildCallInviteText,
   // Disabled (LLM)
@@ -423,7 +424,7 @@ export function CallControls({
   // ── Individual controls ────────────────────────────────────────────────────
 
   const deviceChevronClass =
-    'flex h-11 w-8 flex-shrink-0 items-center justify-center rounded-l-full pl-1 text-[#e3e3e3] transition-colors hover:bg-white/10';
+    'flex h-11 w-8 shrink-0 items-center justify-center rounded-l-full pl-1 text-[#e3e3e3] transition-colors hover:bg-white/10';
 
   const micControl = (
     <div className='relative' ref={micMenuRef}>
@@ -889,6 +890,7 @@ export function CallControls({
         {micControl}
         {cameraControl}
         {screenShareControl}
+        <ColleagueControl sizing={sizing} callId={callId} />
         {recordingControl}
         {markMomentControl}
         {annotateControl}
@@ -913,7 +915,7 @@ export function CallControls({
   // secondary centre controls, keeping the bar to one row on a phone.
 
   const menuItemClass =
-    'cursor-pointer gap-3 rounded-lg px-3 py-2.5 text-sm text-[#e3e3e3] focus:bg-white/10 focus:text-white data-[disabled]:opacity-50';
+    'cursor-pointer gap-3 rounded-lg px-3 py-2.5 text-sm text-[#e3e3e3] focus:bg-white/10 focus:text-white data-disabled:opacity-50';
   const menuIcon = (iconComponent: React.ElementType, isActive = false): React.ReactElement => {
     const Icon = iconComponent;
     return (
@@ -924,7 +926,7 @@ export function CallControls({
   const moreMenu = (
     <DropdownMenu modal={false}>
       <Tooltip content='More options' side='top' sideOffset={10}>
-        <span className='inline-flex flex-shrink-0'>
+        <span className='inline-flex shrink-0'>
           <DropdownMenuTrigger asChild>
             <button
               type='button'
@@ -1079,6 +1081,7 @@ export function CallControls({
         {micControl}
         {cameraControl}
         {screenShareControl}
+        <ColleagueControl sizing={sizing} callId={callId} />
         <div className='hidden items-center gap-2 sm:flex sm:gap-3'>
           {recordingControl}
           {reactionsControl}

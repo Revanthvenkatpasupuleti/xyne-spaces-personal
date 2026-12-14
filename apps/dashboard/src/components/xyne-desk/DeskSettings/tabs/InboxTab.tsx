@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { Plus, X, Check, Pencil, Trash2 } from 'lucide-react';
 import {
+  ChannelType,
   FormContextType,
   FormEntityType,
   MAX_DUPLICATE_SCOPE_FIELDS,
@@ -14,6 +15,7 @@ import { DeskIntegrationCard } from '../../DeskIntegrationCard/DeskIntegrationCa
 import { SocialMediaDeskIntegrationCard } from '../../DeskIntegrationCard/SocialMediaDeskIntegrationCard';
 import { AppStoreDeskIntegrationCard } from '../../DeskIntegrationCard/AppStoreDeskIntegrationCard';
 import { MetaDeskIntegrationCard } from '../../DeskIntegrationCard/MetaDeskIntegrationCard';
+import { XDeskIntegrationCard } from '../../DeskIntegrationCard/XDeskIntegrationCard';
 import { ConnectedAppsSection } from '../ConnectedAppsSection';
 import { ConnectedSlackSection } from '../ConnectedSlackSection';
 import { ConnectedChannelsDeskAppSection } from '../ConnectedChannelsDeskAppSection';
@@ -46,6 +48,89 @@ export const SIGNATURE_AUTO_APPEND_STORAGE_KEY = 'signature-auto-append-enabled'
 /** Max CC picker rows — avoids rendering unbounded user lists in large orgs. */
 const CC_USER_RESULT_LIMIT = 50;
 
+/** Every section that can appear in the Inbox tab, in render order. */
+type InboxSectionId =
+  | 'emailConnection'
+  | 'socialConnections'
+  | 'channelsDeskApp'
+  | 'connectedApps'
+  | 'connectedSlack'
+  | 'inboxOwner'
+  | 'sendAsAlias'
+  | 'dlAliases'
+  | 'defaultCc'
+  | 'appWebhookDelivery'
+  | 'twoStepSend'
+  | 'autoMergeEmails'
+  | 'duplicateDetection'
+  | 'signatures';
+
+/**
+ * Sections rendered per desk channel type — the single source of truth for what the
+ * Inbox tab shows. Email-only settings (alias, DL, CC, signatures, send behaviour)
+ * stay on EMAIL desks; generic desk settings (owner, duplicate detection) show
+ * everywhere; app/Slack connections are 1:N per desk and available on every desk
+ * type except CHANNELS, which is fed only by its own service-account app.
+ * `appWebhookDelivery` is additionally gated at render time: it only shows on APP
+ * desks or desks that already have apps connected.
+ */
+const INBOX_SECTIONS_BY_CHANNEL_TYPE: Record<ChannelType, readonly InboxSectionId[]> = {
+  [ChannelType.EMAIL]: [
+    'emailConnection',
+    'connectedApps',
+    'connectedSlack',
+    'inboxOwner',
+    'sendAsAlias',
+    'dlAliases',
+    'defaultCc',
+    'appWebhookDelivery',
+    'twoStepSend',
+    'autoMergeEmails',
+    'duplicateDetection',
+    'signatures',
+  ],
+  [ChannelType.SLACK]: [
+    'connectedApps',
+    'connectedSlack',
+    'inboxOwner',
+    'appWebhookDelivery',
+    'duplicateDetection',
+  ],
+  [ChannelType.APP]: [
+    'connectedApps',
+    'connectedSlack',
+    'inboxOwner',
+    'appWebhookDelivery',
+    'duplicateDetection',
+  ],
+  [ChannelType.CALL]: [
+    'connectedApps',
+    'connectedSlack',
+    'inboxOwner',
+    'appWebhookDelivery',
+    'duplicateDetection',
+  ],
+  [ChannelType.SOCIAL_MEDIA]: [
+    'socialConnections',
+    'connectedApps',
+    'connectedSlack',
+    'inboxOwner',
+    'appWebhookDelivery',
+    'duplicateDetection',
+  ],
+  [ChannelType.CHANNELS]: [
+    'channelsDeskApp',
+    'inboxOwner',
+    'appWebhookDelivery',
+    'duplicateDetection',
+  ],
+  // Non-desk channel types never open the Desk Settings Inbox tab, but Record
+  // requires every key — empty lists keep the lookup exhaustive and safe.
+  [ChannelType.DEFAULT]: [],
+  [ChannelType.SUPPORT]: [],
+  [ChannelType.SDLC]: [],
+};
+
 function filterUsersByQuery(
   users: ReadonlyArray<{ id: string; name: string; email: string; displayName?: string | null }>,
   query: string,
@@ -68,6 +153,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
     isEmail,
     isApp,
     isSocial,
+    isCall,
     isChannelsDesk,
     isDeskChannel,
     ownerId,
@@ -197,57 +283,82 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
   const ccUserMatchesVisible = ccUserMatches.slice(0, CC_USER_RESULT_LIMIT);
   const ccUserMatchesTruncated = ccUserMatches.length > CC_USER_RESULT_LIMIT;
 
+  // Resolve the channel type from the form's type flags to key the section matrix.
+  const channelTypeKey = isEmail
+    ? ChannelType.EMAIL
+    : isChannelsDesk
+      ? ChannelType.CHANNELS
+      : isSocial
+        ? ChannelType.SOCIAL_MEDIA
+        : isApp
+          ? ChannelType.APP
+          : isCall
+            ? ChannelType.CALL
+            : ChannelType.SLACK; // the only remaining desk channel type
+  const sections = new Set(
+    isDeskChannel ? (INBOX_SECTIONS_BY_CHANNEL_TYPE[channelTypeKey] ?? []) : [],
+  );
+  const showSection = (id: InboxSectionId): boolean => sections.has(id);
+
   return (
     <>
-      {isEmail && <DeskIntegrationCard channelId={channelId} canManage={canManage} />}
-      {isSocial && <SocialMediaDeskIntegrationCard channelId={channelId} canManage={canManage} />}
-      {isSocial && <AppStoreDeskIntegrationCard channelId={channelId} canManage={canManage} />}
-      {isSocial && (
+      {showSection('emailConnection') && (
+        <DeskIntegrationCard channelId={channelId} canManage={canManage} />
+      )}
+      {showSection('socialConnections') && (
+        <SocialMediaDeskIntegrationCard channelId={channelId} canManage={canManage} />
+      )}
+      {showSection('socialConnections') && (
+        <AppStoreDeskIntegrationCard channelId={channelId} canManage={canManage} />
+      )}
+      {showSection('socialConnections') && (
         <MetaDeskIntegrationCard provider='instagram' channelId={channelId} canManage={canManage} />
       )}
-      {isSocial && (
+      {showSection('socialConnections') && (
         <MetaDeskIntegrationCard provider='facebook' channelId={channelId} canManage={canManage} />
       )}
-      {/*
-        Single owner of app connections on every desk type, APP included. Apps and Slack both
-        went 1:N per channel, so unlike social they cannot be managed by a
-        single-connection card.
-      */}
-      {isChannelsDesk && (
+      {showSection('socialConnections') && (
+        <XDeskIntegrationCard channelId={channelId} canManage={canManage} />
+      )}
+      {showSection('channelsDeskApp') && (
         <ConnectedChannelsDeskAppSection channelId={channelId} canManage={canManage} />
       )}
-      {/* A Channels desk is fed only by its app's channels. */}
-      {isDeskChannel && !isChannelsDesk && (
+      {/* Apps and Slack are 1:N per desk — the section components additionally hide
+          themselves for non-managers, and a Channels desk is fed only by its app's
+          channels, so it gets neither. */}
+      {showSection('connectedApps') && (
         <ConnectedAppsSection channelId={channelId} canManage={canManage} />
       )}
-      {isDeskChannel && !isChannelsDesk && (
+      {showSection('connectedSlack') && (
         <ConnectedSlackSection channelId={channelId} canManage={canManage} />
       )}
 
-      <div className='flex flex-col gap-[16px]'>
-        <div className='flex flex-col gap-[4px]'>
-          <div className='text-desk-label'>Inbox Owner</div>
-          <div className='text-desk-helper'>
-            {isEmail
-              ? 'This user will be used to create email tickets in this channel'
-              : 'This user will be used to create tickets in this channel'}
+      {showSection('inboxOwner') && (
+        <div className='flex flex-col gap-[16px]'>
+          <div className='flex flex-col gap-[4px]'>
+            <div className='text-desk-label'>Inbox Owner</div>
+            <div className='text-desk-helper'>
+              {isEmail
+                ? 'This user will be used to create email tickets in this channel'
+                : 'This user will be used to create tickets in this channel'}
+            </div>
           </div>
+          <fieldset
+            disabled={!canManage}
+            className={`w-full max-w-[300px] border-0 p-0 m-0 min-w-0 ${!canManage ? 'opacity-50' : ''}`}
+          >
+            <UserSelector
+              selectedUserId={ownerId || null}
+              onUserSelect={userId => {
+                if (userId) setOwner(userId);
+              }}
+              channelId={channelId}
+            />
+          </fieldset>
         </div>
-        <fieldset
-          disabled={!canManage}
-          className={`w-full max-w-[300px] border-0 p-0 m-0 min-w-0 ${!canManage ? 'opacity-50' : ''}`}
-        >
-          <UserSelector
-            selectedUserId={ownerId || null}
-            onUserSelect={userId => {
-              if (userId) setOwner(userId);
-            }}
-            channelId={channelId}
-          />
-        </fieldset>
-      </div>
+      )}
 
-      {isEmail && (
+      {showSection('sendAsAlias') && (
         <div className='flex flex-col gap-[16px]'>
           <div className='flex flex-col gap-[4px]'>
             <div className='text-desk-label'>Send-as alias</div>
@@ -273,7 +384,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
             readOnly={!canManage}
             disabled={!canManage}
             aria-invalid={!!sendAsAliasError}
-            className={`h-[36px] w-full max-w-[300px] rounded-[10px] border bg-background px-[14px] py-[10px] text-sm text-foreground placeholder:text-muted-foreground shadow-sm focus:outline-none focus:ring-1 disabled:cursor-not-allowed disabled:opacity-50 read-only:cursor-default read-only:bg-muted/40 read-only:focus:ring-0 ${
+            className={`h-[36px] w-full max-w-[300px] rounded-[10px] border bg-background px-[14px] py-[10px] text-sm text-foreground placeholder:text-muted-foreground shadow-xs focus:outline-hidden focus:ring-1 disabled:cursor-not-allowed disabled:opacity-50 read-only:cursor-default read-only:bg-muted/40 read-only:focus:ring-0 ${
               sendAsAliasError
                 ? 'border-red-500 focus:ring-red-500'
                 : 'border-border focus:ring-desk-accent'
@@ -287,7 +398,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
         </div>
       )}
 
-      {isEmail && isDl && (
+      {showSection('dlAliases') && isDl && (
         <div className='flex flex-col gap-[16px]'>
           <div className='flex flex-col gap-[4px]'>
             <div className='text-desk-label'>Additional inbound addresses</div>
@@ -299,7 +410,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
             </div>
           </div>
           <div
-            className={`flex w-full max-w-[500px] flex-wrap items-center gap-1.5 rounded-[10px] border border-border bg-background p-[6px] text-sm shadow-sm focus-within:ring-1 focus-within:ring-desk-accent ${
+            className={`flex w-full max-w-[500px] flex-wrap items-center gap-1.5 rounded-[10px] border border-border bg-background p-[6px] text-sm shadow-xs focus-within:ring-1 focus-within:ring-desk-accent ${
               !canManage ? 'cursor-not-allowed bg-muted/40 opacity-60' : ''
             }`}
           >
@@ -338,7 +449,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
               placeholder={dlAliases.length === 0 ? 'support.global@yourcompany.io' : ''}
               readOnly={!canManage}
               disabled={!canManage}
-              className='h-[24px] min-w-[180px] flex-1 border-0 bg-transparent px-[6px] text-sm text-foreground placeholder:text-muted-foreground focus:outline-none disabled:cursor-not-allowed'
+              className='h-[24px] min-w-[180px] flex-1 border-0 bg-transparent px-[6px] text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden disabled:cursor-not-allowed'
               data-track-category='DeskSettings'
               data-track-name='DlAliasInput'
             />
@@ -346,7 +457,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
         </div>
       )}
 
-      {isEmail && (
+      {showSection('defaultCc') && (
         <div className='flex flex-col gap-[16px]'>
           <div className='flex flex-col gap-[4px]'>
             <div className='text-desk-label'>Default CC</div>
@@ -356,7 +467,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
           </div>
           <div className='relative'>
             <div
-              className={`flex w-full items-center gap-1.5 overflow-x-auto rounded-[10px] border border-border bg-background p-[6px] text-sm shadow-sm scrollbar-none focus-within:ring-1 focus-within:ring-desk-accent ${
+              className={`flex w-full items-center gap-1.5 overflow-x-auto rounded-[10px] border border-border bg-background p-[6px] text-sm shadow-xs scrollbar-none focus-within:ring-1 focus-within:ring-desk-accent ${
                 !canManage ? 'cursor-not-allowed bg-muted/40 opacity-60' : ''
               }`}
             >
@@ -420,7 +531,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
                 placeholder={ccEmails.length === 0 ? 'Add email recipients' : ''}
                 readOnly={!canManage}
                 disabled={!canManage}
-                className='min-w-[80px] flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-desk-helper disabled:cursor-not-allowed'
+                className='min-w-[80px] flex-1 bg-transparent text-sm text-foreground outline-hidden placeholder:text-desk-helper disabled:cursor-not-allowed'
               />
             </div>
 
@@ -447,7 +558,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
                         userId={user.id}
                         size='sm'
                         showActiveStatus={false}
-                        className='!size-6 shrink-0 !rounded-full'
+                        className='size-6! shrink-0 rounded-full!'
                       />
                       <span className='min-w-0 flex-1 truncate text-[13px] leading-[18px]'>
                         <span className='font-medium text-foreground'>{user.name}</span>
@@ -473,7 +584,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
         </div>
       )}
 
-      {showAppWebhookDelivery && (
+      {showSection('appWebhookDelivery') && showAppWebhookDelivery && (
         <div className='flex items-start justify-between gap-4'>
           <div className='flex flex-col gap-[4px]'>
             <div className='text-desk-label'>Send replies to app webhook</div>
@@ -492,7 +603,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
         </div>
       )}
 
-      {isEmail && (
+      {showSection('twoStepSend') && (
         <div className='flex items-start justify-between gap-4'>
           <div className='flex flex-col gap-[4px]'>
             <div className='text-desk-label'>Two-step send</div>
@@ -511,7 +622,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
         </div>
       )}
 
-      {isEmail && (
+      {showSection('autoMergeEmails') && (
         <div className='flex items-start justify-between gap-4'>
           <div className='flex flex-col gap-[4px]'>
             <div className='text-desk-label'>Auto-merge similar emails</div>
@@ -530,7 +641,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
         </div>
       )}
 
-      {isDeskChannel && (
+      {showSection('duplicateDetection') && (
         <div className='flex flex-col gap-[16px]'>
           <div className='flex items-start justify-between gap-4'>
             <div className='flex flex-col gap-[4px]'>
@@ -609,7 +720,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
                     aria-label='Custom duplicate detection window in days'
                     data-track-category='DeskSettings'
                     data-track-name='EditDuplicateLookbackCustomDays'
-                    className='h-8 w-20 rounded-md border border-input bg-transparent px-2 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-ring disabled:opacity-50 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none'
+                    className='h-8 w-20 rounded-md border border-input bg-transparent px-2 text-sm text-foreground focus:outline-hidden focus:ring-1 focus:ring-ring disabled:opacity-50 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none'
                   />
                   <span className='text-sm text-desk-muted'>days</span>
                 </div>
@@ -700,7 +811,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
                     trigger={
                       <button
                         type='button'
-                        className='inline-flex h-[28px] items-center gap-1.5 rounded-[10px] border border-border bg-background px-3 py-1.5 text-desk-label text-foreground shadow-sm transition-colors hover:bg-muted/40 disabled:cursor-not-allowed disabled:opacity-50'
+                        className='inline-flex h-[28px] items-center gap-1.5 rounded-[10px] border border-border bg-background px-3 py-1.5 text-desk-label text-foreground shadow-xs transition-colors hover:bg-muted/40 disabled:cursor-not-allowed disabled:opacity-50'
                         disabled={
                           !canManage || !duplicateDetectionEnabled || duplicateScopeFieldCapReached
                         }
@@ -736,7 +847,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
         </div>
       )}
 
-      {isEmail && (
+      {showSection('signatures') && (
         <div className='flex flex-col gap-[16px] rounded-[16px] bg-muted/60 p-[6px] dark:bg-muted/20'>
           <div className='flex items-start justify-between gap-4 py-[8px]'>
             <div className='flex flex-col gap-[4px] px-[6px]'>
@@ -827,7 +938,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
 
               <button
                 type='button'
-                className='inline-flex h-[32px] items-center gap-1.5 rounded-[10px] border border-border bg-background px-3 py-1.5 text-desk-label text-foreground shadow-sm transition-colors hover:bg-muted/40 disabled:cursor-not-allowed disabled:opacity-50'
+                className='inline-flex h-[32px] items-center gap-1.5 rounded-[10px] border border-border bg-background px-3 py-1.5 text-desk-label text-foreground shadow-xs transition-colors hover:bg-muted/40 disabled:cursor-not-allowed disabled:opacity-50'
                 disabled={!signatureAutoAppendEnabled}
                 onClick={() => {
                   setEditingSignature(undefined);
@@ -844,7 +955,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
             <div
               className={`flex flex-col gap-[4px] transition-opacity duration-300 ${signatureAutoAppendEnabled ? 'opacity-100' : 'opacity-40'}`}
             >
-              <div className='flex flex-col max-h-[120px] rounded-[14px] p-[6px] gap-[6px] border border-border bg-background overflow-y-auto shadow-sm scrollbar-none'>
+              <div className='flex flex-col max-h-[120px] rounded-[14px] p-[6px] gap-[6px] border border-border bg-background overflow-y-auto shadow-xs scrollbar-none'>
                 {(signatures ?? []).map(sig => (
                   <div
                     key={sig.id}
@@ -916,7 +1027,7 @@ export const InboxTab: React.FC<InboxTabProps> = ({ channelId, form, signatures 
               <div className='flex justify-end'>
                 <button
                   type='button'
-                  className='inline-flex h-[32px] items-center gap-1.5 rounded-[10px] border border-border bg-background px-3 py-1.5 text-desk-label text-foreground shadow-sm transition-colors hover:bg-muted/40 disabled:cursor-not-allowed disabled:opacity-50'
+                  className='inline-flex h-[32px] items-center gap-1.5 rounded-[10px] border border-border bg-background px-3 py-1.5 text-desk-label text-foreground shadow-xs transition-colors hover:bg-muted/40 disabled:cursor-not-allowed disabled:opacity-50'
                   disabled={!signatureAutoAppendEnabled}
                   onClick={() => {
                     setEditingSignature(undefined);

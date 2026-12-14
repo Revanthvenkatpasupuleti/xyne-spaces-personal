@@ -1,135 +1,144 @@
-import type { TransitKeyPair } from '@xyne/shared';
+import { indexedDbTransitKeyStore, TransitKeyUnavailableError } from '@xyne/shared';
+import type { TransitKeyStore } from '@xyne/shared';
 import { logger, Event as LogEvent } from '../utils/logger';
+import { electronTransitKeyStore } from './electronTransitKeyStore';
 
-/**
- * This browser's transit key pair (ECDH P-256). The private key is generated with
- * `extractable: false`, so page JavaScript can only ask the browser to use it, never read it.
- * It is persisted in IndexedDB as a CryptoKey object and reused on later loads, surviving
- * logout: the transit AES keys are derived from it and the encryption service's public keys,
- * so with a persisted pair the server can encrypt for this browser at any time.
- */
-
-const DB_NAME = 'xyne-transit-key';
-const DB_VERSION = 1;
-const STORE = 'keys';
-const PAIR_KEY = 'pair';
-const LOCK_NAME = 'xyne-transit-key';
-
-const ALGORITHM: EcKeyGenParams = { name: 'ECDH', namedCurve: 'P-256' };
-
-interface StoredTransitKey {
-  keyPair: CryptoKeyPair;
-  /** Base64 uncompressed P-256 point. */
-  publicKey: string;
-  createdAt: number;
-}
-
-let dbPromise: Promise<IDBDatabase> | null = null;
-
-function getErrorMessage(error: unknown): string {
+function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function logTransitKeyWarning(message: string, error?: unknown): void {
-  logger.warn(LogEvent.FRONTEND_ERROR, {
-    type: 'transit_key',
-    message: '[TransitKey] ' + message,
-    ...(error !== undefined ? { error: getErrorMessage(error) } : {}),
+/** One wait for the main process's key; its helpers are capped at 3 s each. */
+const DESKTOP_STORE_TIMEOUT_MS = 12_000;
+
+/**
+ * Waits before each retry of the main process's key, for a slow start (a helper spinning up, a
+ * busy TPM); after the last one the failure goes to the user, who can retry from there.
+ */
+const DESKTOP_RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('Desktop transit key timed out')), timeoutMs);
   });
-}
-
-function isSupported(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    window.isSecureContext &&
-    typeof crypto !== 'undefined' &&
-    !!crypto.subtle &&
-    typeof indexedDB !== 'undefined'
-  );
-}
-
-function openDB(): Promise<IDBDatabase> {
-  if (dbPromise) return dbPromise;
-  dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-    request.onerror = (): void => reject(new Error('Failed to open transit key IndexedDB'));
-    request.onsuccess = (): void => resolve(request.result);
-    request.onupgradeneeded = (event): void => {
-      const db = (event.target as IDBOpenDBRequest).result;
-      if (!db.objectStoreNames.contains(STORE)) {
-        db.createObjectStore(STORE);
-      }
-    };
-  }).catch((err: unknown) => {
-    // Let the next call retry instead of caching the failure forever.
-    dbPromise = null;
-    throw err;
-  });
-  return dbPromise;
-}
-
-async function idbGet<T>(key: string): Promise<T | undefined> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const request = db.transaction([STORE], 'readonly').objectStore(STORE).get(key);
-    request.onsuccess = (): void => resolve(request.result as T | undefined);
-    request.onerror = (): void =>
-      reject(new Error('Failed to read the transit key from IndexedDB'));
-  });
-}
-
-async function idbPut(key: string, value: unknown): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const request = db.transaction([STORE], 'readwrite').objectStore(STORE).put(value, key);
-    request.onsuccess = (): void => resolve();
-    request.onerror = (): void => reject(new Error('Failed to write the transit key to IndexedDB'));
-  });
-}
-
-async function withLock<R>(fn: () => Promise<R>): Promise<R> {
-  if (typeof navigator !== 'undefined' && navigator.locks) {
-    return navigator.locks.request(LOCK_NAME, fn);
-  }
-  return fn();
-}
-
-function toBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary);
-}
-
-async function createTransitKey(): Promise<StoredTransitKey> {
-  // Only the private key honours `extractable: false`; the public key is always exportable.
-  const keyPair = await crypto.subtle.generateKey(ALGORITHM, false, ['deriveBits']);
-  const point = new Uint8Array(await crypto.subtle.exportKey('raw', keyPair.publicKey));
-  return { keyPair, publicKey: toBase64(point), createdAt: Date.now() };
+  return Promise.race([promise, timedOut]).finally(() => clearTimeout(timer));
 }
 
 /**
- * Returns this browser's transit key pair, creating and persisting it on first use. Returns
- * null when WebCrypto or IndexedDB are unavailable (insecure origin, some private modes), so
- * the caller can fall back to an in-memory pair.
+ * The main process's keys, which every window shares, retried a few times. Never this window's
+ * own key on a slow or failing main process: windows share one session, so a window with a
+ * different key for a workspace would overwrite the key the others registered for it.
  */
-export async function getOrCreateTransitKeyPair(): Promise<TransitKeyPair | null> {
-  if (!isSupported()) {
-    logTransitKeyWarning('WebCrypto or IndexedDB unavailable — using an in-memory transit key');
-    return null;
-  }
-  try {
-    // The lock stops two tabs opened at once from each generating (and overwriting) a pair.
-    return await withLock(async () => {
-      const existing = await idbGet<StoredTransitKey>(PAIR_KEY);
-      if (existing?.keyPair?.privateKey) {
-        return { privateKey: existing.keyPair.privateKey, publicKey: existing.publicKey };
+const desktopTransitKeyStore: TransitKeyStore = {
+  async getOrCreate(scope) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await withTimeout(
+          electronTransitKeyStore.getOrCreate(scope),
+          DESKTOP_STORE_TIMEOUT_MS,
+        );
+      } catch (error: unknown) {
+        if (attempt >= DESKTOP_RETRY_DELAYS_MS.length) {
+          // A timeout here is the key store's failure too, so the user sees it as one.
+          throw error instanceof TransitKeyUnavailableError
+            ? error
+            : new TransitKeyUnavailableError('desktop', errorMessage(error));
+        }
+        const delayMs = DESKTOP_RETRY_DELAYS_MS[attempt];
+        logger.warn(LogEvent.FRONTEND_ERROR, {
+          type: 'transit_key',
+          message: '[TransitKey] Desktop transit key unavailable; retrying',
+          error: errorMessage(error),
+          attempt,
+          delayMs,
+        });
+        await new Promise(resolve => setTimeout(resolve, delayMs));
       }
-      const created = await createTransitKey();
-      await idbPut(PAIR_KEY, created);
-      return { privateKey: created.keyPair.privateKey, publicKey: created.publicKey };
+    }
+  },
+
+  async clear() {
+    try {
+      await withTimeout(electronTransitKeyStore.clear(), DESKTOP_STORE_TIMEOUT_MS);
+    } catch (error: unknown) {
+      throw error instanceof TransitKeyUnavailableError
+        ? error
+        : new TransitKeyUnavailableError('desktop', errorMessage(error));
+    }
+  },
+};
+
+/**
+ * Each host has one store, keeping a key pair per workspace. Desktop builds with the key API:
+ * the main process's keys (Secure Enclave, TPM, or the platform's software store where the
+ * machine has neither). Browsers, and desktop builds from before the key API: the persisted
+ * IndexedDB pairs, which all tabs share.
+ */
+const deviceStore: TransitKeyStore = window.electronAPI?.transitKey
+  ? desktopTransitKeyStore
+  : indexedDbTransitKeyStore;
+
+/** The last clear(), finished or not; this page's getOrCreate waits for it. */
+let clearing: Promise<void> = Promise.resolve();
+
+/** The device's store, whose pairs this page never uses while a clear() it started is running. */
+export const transitKeyStore: TransitKeyStore = {
+  async getOrCreate(scope) {
+    await clearing;
+    return deviceStore.getOrCreate(scope);
+  },
+
+  clear() {
+    const cleared = deviceStore.clear();
+    clearing = cleared.catch(() => undefined);
+    return cleared;
+  },
+};
+
+const KEYS_CHANNEL = 'xyne-transit-keys';
+const KEYS_DELETED = 'deleted';
+
+let keysChannel: BroadcastChannel | null | undefined;
+
+/** One channel per page, for posting and listening alike, so a page never hears itself. */
+function channel(): BroadcastChannel | null {
+  if (keysChannel === undefined) {
+    try {
+      keysChannel =
+        typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(KEYS_CHANNEL);
+    } catch {
+      keysChannel = null;
+    }
+  }
+  return keysChannel;
+}
+
+/** Calls `listener` when another tab or window of this app has deleted the transit keys. */
+export function onTransitKeysDestroyedElsewhere(listener: () => void): () => void {
+  const keys = channel();
+  if (!keys) return () => undefined;
+  const onMessage = (event: MessageEvent): void => {
+    if (event.data === KEYS_DELETED) listener();
+  };
+  keys.addEventListener('message', onMessage);
+  return () => keys.removeEventListener('message', onMessage);
+}
+
+/**
+ * Deletes every transit key pair on this device, for every workspace, and tells the other tabs
+ * and windows. Runs once per logout and once per sign-in, from the auth flow, never from a
+ * setup: windows and tabs share the store, so a setup that cleared it would delete the pair
+ * another one has just registered. Never rejects; a failure is logged.
+ */
+export async function destroyTransitKeys(): Promise<void> {
+  try {
+    await transitKeyStore.clear();
+    channel()?.postMessage(KEYS_DELETED);
+  } catch (error: unknown) {
+    logger.error(LogEvent.FRONTEND_ERROR, {
+      type: 'transit_key',
+      message: '[TransitKey] Could not delete the transit keys',
+      error: errorMessage(error),
     });
-  } catch (err: unknown) {
-    logTransitKeyWarning('Failed to get or create the transit key pair', err);
-    return null;
   }
 }

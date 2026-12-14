@@ -1,15 +1,14 @@
 import { repositories } from '@/database/repositories';
 import { getCanvasUrl } from '@/services/canvasService';
 import { logger } from '@/utils/logger';
-// Disabled (LLM)
-// import { Prisma, type Call } from '@prisma/client';
-import { type Call } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { config } from '@/config/env';
 // import { Agent } from '@framework'; // framework removed
 import { unifiedBotUserService } from '@/bots/unified/services/unified-bot-user-service.js';
-// Disabled (LLM)
-// import { MessageType, AttachmentEntityType, CallOrigin, CallType, TicketPriority, NotificationType } from '@xyne/shared';
-import { MessageType, AttachmentEntityType, TicketPriority, NotificationType } from '@xyne/shared';
+import { MessageType, AttachmentEntityType, CallOrigin, CallType, TicketPriority, NotificationType } from '@xyne/shared';
+import { derive } from '@xyne/spec';
+import { readFacts } from '@/database/readFacts';
+import type { SealedText } from '@/services/encryption/egress';
 import { notificationService } from '@/services/notificationService';
 import { db } from '@/database/client';
 import { randomUUID } from 'crypto';
@@ -25,25 +24,32 @@ import {
   executeCallLlmOnce,
   executeCallLlmWithRetry,
   executeStreamingLlmRequest,
+  newSealedTranscriptNonce,
+  sealedTranscriptNumberedPlaceholder,
+  sealedTranscriptPlaceholder,
+  type CallLlmOptions,
+  type SealedTranscriptInput,
   type SummaryModelType,
 } from './callLlmRetry';
-// Disabled (LLM)
-// import { callRecordingService } from '@/services/callRecordingService';
+import { isGatewayLlmEnabled } from '@/services/callAi/gatewayLlm';
+import { boundSealedTranscriptStats, type SealedTranscriptStats } from '@/services/sealedTranscriptStats';
+import { runWithDekPassthrough } from '@/services/encryption';
+import { callRecordingService } from '@/services/callRecordingService';
 import { callLabelService } from '@/services/callLabelService';
 import { TagMethod } from '@xyne/shared';
 import { callDocumentService } from '@/services/callDocumentService';
 import { callNotesCanvasService } from '@/services/callNotesCanvasService';
 import { callSubject } from '@/utils/callTypeUtils';
 import { isTranscriptUnlinked } from '@/utils/transcriptUnlink';
-// Disabled (LLM)
-// import { logDetailedSummaryFailed } from '@/services/detailedSummaryFailureLog';
+import { logDetailedSummaryFailed } from '@/services/detailedSummaryFailureLog';
 import { RECORDING_TITLE_PROMPT } from '@/services/recordingSummaryTemplates';
-import { acquireLock, releaseLock } from '@/utils/distributedLock';
+import { acquireLock, keepLockAlive, releaseLock } from '@/utils/distributedLock';
 import { mapWithConcurrency } from '@/utils/concurrency';
 // import { orgLLMCredentialService } from '@/services/orgLLMCredentialService'; // framework removed
-// Disabled (LLM)
-// import { processCallWithSummaryTx } from '@/bypassAcl/transactions/transcriptService';
-// import { emitCallSummaryReadyToApp } from '@/services/callSummaryAppEventService';
+import type { DbCall } from '@/database/db';
+import { processCallWithSummaryTx } from '@/bypassAcl/transactions/transcriptService';
+import { recordCallSealedTranscriptEntryCount } from '@/bypassAcl/callServices';
+import { emitCallSummaryReadyToApp } from '@/services/callSummaryAppEventService';
 
 const SPEAKER_IDENTIFICATION_CAC_KEY = 'speaker_identification_config';
 
@@ -69,6 +75,53 @@ export interface TranscriptAttachmentMetadata {
 
 // Consolidation gap: if same speaker speaks within this gap, merge into single entry
 const TRANSCRIPT_CONSOLIDATION_GAP_SECONDS = 30;
+
+export { sealedTranscriptNumberedPlaceholder, sealedTranscriptPlaceholder };
+/** The encryption service's file container (XEF1): what a sealed transcript object starts with. */
+const FILE_CONTAINER_MAGIC = 'XEF1';
+/** The sealed object's custom metadata holding its stats (python-agent transcription/sealed.py). */
+const SEALED_STATS_METADATA = 'xyne-transcript-stats';
+
+/** Counts the agent writes in the sealed object's metadata: nothing about what was said. */
+export type { SealedTranscriptStats };
+
+/** The entry count of the sealed transcript last processed for a call (`calls.metadata`). */
+export function sealedEntryCountProcessed(call: Pick<DbCall, 'metadata'> | null | undefined): number {
+  const meta = call?.metadata;
+  const value = meta && typeof meta === 'object' && !Array.isArray(meta) ? (meta as Record<string, unknown>).sealedTranscriptEntryCount : undefined;
+  return typeof value === 'number' ? value : -1;
+}
+
+/**
+ * A sealed transcript's summary could not be made (an LLM, gateway or encryption-service
+ * failure). Its entry count is then not recorded, so the version is processed again: the queue
+ * job rethrows this to retry with backoff, and the webhook or reconcile can still pick it up later.
+ */
+export class SealedSummaryFailedError extends Error {
+  constructor(callId: string) {
+    super(`sealed summary failed for call ${callId}`);
+    this.name = 'SealedSummaryFailedError';
+  }
+}
+
+/**
+ * A call's sealed transcript (python-agent transcription/sealed.py): `sealed` is the object as
+ * stored (an XEF1 file container), base64-encoded, relayed to the encryption service and the
+ * viewer as-is. The backend reads only the stats in the object's metadata.
+ */
+export interface SealedTranscript {
+  callId: string;
+  /** The stored object, base64. */
+  sealed: string;
+  stats: SealedTranscriptStats;
+  /** This run's placeholder nonce (newSealedTranscriptNonce): only its tokens are filled in. */
+  nonce: string;
+}
+
+/** What a prompt's LLM call carries for `t`: the object as stored and this run's nonce. */
+export function sealedTranscriptInput(t: SealedTranscript): SealedTranscriptInput {
+  return { callId: t.callId, sealed: t.sealed, nonce: t.nonce };
+}
 
 // AI Summary prompt for call transcripts - Markdown format
 const CALL_SUMMARY_PROMPT = `
@@ -592,6 +645,55 @@ export class TranscriptService {
    *
    * TEST MODE: Set USE_TEST_TRANSCRIPT=true to use local transcript.json file
    */
+  sealedTranscriptPath(callId: string): string {
+    return `transcriptions/${callId}.sealed`;
+  }
+
+  /**
+   * The call's sealed transcript, or null when the agent wrote none (an unsealed call, or the
+   * plaintext .jsonl before sealing). The object is the encryption service's file container (XEF1)
+   * under the call's transcript key; it is read raw and relayed base64-encoded, and nothing here
+   * can or tries to open it. The stats come from the object's metadata. Throws on a malformed object.
+   */
+  async loadSealedTranscript(callId: string): Promise<SealedTranscript | null> {
+    const path = this.sealedTranscriptPath(callId);
+    if (!(await this.transcriptStorage.fileExists(path))) return null;
+    const [buffer, info] = await Promise.all([
+      this.transcriptStorage.getFileBuffer(path),
+      this.transcriptStorage.getFileMetadata(path),
+    ]);
+    if (buffer.subarray(0, FILE_CONTAINER_MAGIC.length).toString('latin1') !== FILE_CONTAINER_MAGIC) {
+      throw new Error(`Sealed transcript is not a file container: ${path}`);
+    }
+    // GCS and S3 both put custom metadata under `metadata` (S3 lower-cases the keys; ours are).
+    const statsText = (info?.metadata as Record<string, string> | undefined)?.[SEALED_STATS_METADATA];
+    let stats: Partial<Record<keyof SealedTranscriptStats, unknown>>;
+    try {
+      stats = JSON.parse(statsText ?? '') as Partial<Record<keyof SealedTranscriptStats, unknown>>;
+    } catch {
+      throw new Error(`Sealed transcript has no stats metadata: ${path}`);
+    }
+    // The metadata is not authenticated: its counts are bounded by the object's size.
+    const { stats: bounded, clamped } = boundSealedTranscriptStats(stats, buffer.length);
+    if (clamped) logger.warn(`[${callId}] sealed_transcript_stats_clamped`, { bytes: buffer.length });
+    logger.info(`[${callId}] sealed_transcript_loaded`, { bytes: buffer.length, entry_count: bounded.entryCount });
+    return { callId, sealed: buffer.toString('base64'), nonce: newSealedTranscriptNonce(), stats: bounded };
+  }
+
+  /**
+   * The call's sealed transcript object as stored (its XEF1 bytes, never opened here), streamed
+   * for the viewer's download; null when the agent wrote none.
+   */
+  async openSealedTranscriptObject(callId: string): Promise<AsyncIterable<Buffer> | null> {
+    const path = this.sealedTranscriptPath(callId);
+    if (!(await this.transcriptStorage.fileExists(path))) return null;
+    return (await this.transcriptStorage.createReadStream(path)) as unknown as AsyncIterable<Buffer>;
+  }
+
+  async transcriptIsSealed(callId: string): Promise<boolean> {
+    return this.transcriptStorage.fileExists(this.sealedTranscriptPath(callId));
+  }
+
   async retrieveTranscript(callId: string): Promise<string | null> {
     const storagePath = `transcriptions/${callId}.jsonl`;
     try {
@@ -613,6 +715,21 @@ export class TranscriptService {
       logger.error(`[${callId}] transcript_download_failed`, { error: error, path: storagePath, stack: error instanceof Error ? error.stack : undefined });
       throw error;
     }
+  }
+
+  /**
+   * Stores transcript entries as the call's raw JSONL transcript, where
+   * retrieveTranscript reads it. For transcripts that don't come from the
+   * transcription agent (e.g. Google Meet's own, services/meetTranscriptService.ts).
+   */
+  async storeRawTranscript(callId: string, entries: TranscriptEntry[]): Promise<void> {
+    const buffer = Buffer.from(entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n', 'utf-8');
+    await this.transcriptStorage.uploadFileV2(buffer, {
+      path: `transcriptions/${callId}.jsonl`,
+      contentType: 'application/x-ndjson',
+      metadata: { callId, type: 'transcript' },
+    });
+    logger.info(`[${callId}] raw_transcript_stored`, { entries_count: entries.length });
   }
 
   /**
@@ -884,11 +1001,12 @@ export class TranscriptService {
 
   async transcriptExists(callId: string): Promise<boolean> {
     try {
-      const [formatted, raw] = await Promise.all([
+      const [formatted, raw, sealed] = await Promise.all([
         this.transcriptStorage.fileExists(`attachments/${callId}_formatted.txt`),
         this.transcriptStorage.fileExists(`transcriptions/${callId}.jsonl`),
+        this.transcriptStorage.fileExists(this.sealedTranscriptPath(callId)),
       ]);
-      return formatted || raw;
+      return formatted || raw || sealed;
     } catch (error) {
       logger.error(`Failed to check transcript existence for ${callId}:`, error);
       return false;
@@ -1099,11 +1217,16 @@ export class TranscriptService {
   /**
    * Generate AI summary from the formatted transcript with explicit retry loop.
    */
+  /**
+   * `options.sealed`: the summary is only stored. With the transit proxy it then comes back as
+   * workspace-DEK ciphertext (store it as-is, never read it).
+   */
   async generateCallSummary(
     transcript: string,
     callId?: string,
     modelType?: SummaryModelType,
     workspaceId?: string,
+    options: { sealed?: CallLlmOptions['sealed'] } = {},
   ): Promise<string | null> {
     const callCreator = await this.getCallCreatorName(callId);
     const prompt = CALL_SUMMARY_PROMPT
@@ -1115,6 +1238,8 @@ export class TranscriptService {
       () => prompt,
       'call_summary',
       callId || 'unknown',
+      undefined,
+      { modelType, sealed: options.sealed },
     );
 
     if (!extracted.ok) {
@@ -1140,19 +1265,33 @@ export class TranscriptService {
   /**
    * Generate a short AI title from transcript with explicit retry loop.
    */
+  /**
+   * `options.sealed`: as for generateCallSummary. The title is then stored as the model wrote it,
+   * since the backend gets only ciphertext.
+   */
   async generateCallTitle(
-    transcript: string,
+    transcript: string | SealedText,
     callId?: string,
     promptTemplate = CALL_TITLE_PROMPT,
     modelType?: SummaryModelType,
+    options: { sealed?: CallLlmOptions['sealed'] } = {},
   ): Promise<string | null> {
-    const prompt = promptTemplate.replace('{transcript}', transcript);
+    // A transcript of sealed messages stays SealedText: its parts go in place of {transcript}.
+    const at = promptTemplate.indexOf('{transcript}');
+    const prompt: string | SealedText =
+      typeof transcript === 'string'
+        ? promptTemplate.replace('{transcript}', transcript)
+        : at < 0
+          ? promptTemplate
+          : [promptTemplate.slice(0, at), ...transcript, promptTemplate.slice(at + '{transcript}'.length)];
 
     const extracted = await executeCallLlmWithRetry(
       () => this.createAgent(callId, modelType),
       () => prompt,
       'call_title',
       callId || 'unknown',
+      undefined,
+      { modelType, sealed: options.sealed },
     );
 
     if (!extracted.ok) {
@@ -1167,8 +1306,13 @@ export class TranscriptService {
    * retry/extraction path as `generateCallTitle`, but using the recording-
    * specific prompt so recording and regular-call title wording can diverge.
    */
-  async generateRecordingTitle(transcript: string, callId?: string, modelType?: SummaryModelType): Promise<string | null> {
-    return this.generateCallTitle(transcript, callId, RECORDING_TITLE_PROMPT, modelType);
+  async generateRecordingTitle(
+    transcript: string,
+    callId?: string,
+    modelType?: SummaryModelType,
+    options: { sealed?: CallLlmOptions['sealed'] } = {},
+  ): Promise<string | null> {
+    return this.generateCallTitle(transcript, callId, RECORDING_TITLE_PROMPT, modelType, options);
   }
 
   /**
@@ -1182,15 +1326,23 @@ export class TranscriptService {
   /**
    * Format conversation messages for title generation
    */
-  private async formatConversationMessagesForTitle(conversationId: string): Promise<string | null> {
+  private async formatConversationMessagesForTitle(conversationId: string): Promise<SealedText | null> {
     try {
       const messages = await repositories.messages.getConversationMessages(conversationId);
       const messagesArray = Array.isArray(messages) ? messages : messages.data;
 
-      // Filter valid messages once
-      const validMessages = messagesArray.filter(
-        (msg) => msg.msgType !== MessageType.SYSTEM && msg.senderId && msg.content?.trim()
+      // Filter valid messages once. The content is sealed: whether it has text is a fact.
+      const candidates = messagesArray.filter(
+        (msg) => msg.msgType !== MessageType.SYSTEM && msg.senderId && msg.content
       );
+      if (!candidates.length) return null;
+      const facts = await readFacts(
+        'Message',
+        candidates,
+        { content: { textIsEmpty: derive.textIsEmpty } },
+        candidates[0].workspaceId,
+      );
+      const validMessages = candidates.filter((_, index) => facts[index]?.content?.textIsEmpty === false);
       if (!validMessages.length) return null;
 
       // Get unique user IDs and fetch user names
@@ -1201,9 +1353,12 @@ export class TranscriptService {
       });
       const userMap = new Map(users.map((u) => [u.id, u.name || u.email || u.id]));
 
-      return validMessages
-        .map((msg) => `${userMap.get(msg.senderId) || msg.senderId}: ${msg.content}`)
-        .join('\n');
+      // The sealed bodies stay apart: the title prompt is SealedText.
+      return validMessages.flatMap((msg, index) => [
+        ...(index > 0 ? ['\n'] : []),
+        `${userMap.get(msg.senderId) || msg.senderId}: `,
+        msg.content,
+      ]);
     } catch (error) {
       logger.error(`Failed to format conversation messages for title: ${conversationId}`, error);
       return null;
@@ -1227,8 +1382,7 @@ export class TranscriptService {
 
     try {
       const extracted = await executeCallLlmOnce(
-        // The legacy agent keeps resolving credentials without the call, as before;
-        // `callId` only lets the Claw engine act as the call's creator.
+        // `callId` is for logs only.
         () => this.createAgent(),
         prompt,
         'ticket_suggestions',
@@ -1328,7 +1482,7 @@ export class TranscriptService {
    * labels. `logPath` names the calling pipeline in the logs.
    */
   async generateAndSaveLabels(
-    call: Call,
+    call: DbCall,
     formattedTranscript: string,
     method: TagMethod = TagMethod.LLM,
     logPath?: string,
@@ -1380,8 +1534,7 @@ export class TranscriptService {
 
     try {
       const extracted = await executeCallLlmOnce(
-        // The legacy agent keeps resolving credentials without the call, as before;
-        // `callId` only lets the Claw engine act as the call's creator.
+        // `callId` is for logs only.
         () => this.createAgent(),
         prompt,
         'pulse_data',
@@ -1429,6 +1582,131 @@ export class TranscriptService {
    * @param markdownSummary - The AI-generated Markdown summary
    * @param ticketSuggestions - Optional array of ticket suggestions to append as markdown
    */
+  /**
+   * With the transit proxy, on the egress gateway: the summary and title come back as workspace-DEK
+   * ciphertext and are stored as-is: on the call, as the summary reply in the conversation and as
+   * the call message's title (message content is an encrypted field, so the dashboard decrypts
+   * it like the call's own fields). The detailed-summary canvas runs as on the direct engine; its
+   * reply is decrypted here. The outputs that need the summary or transcript as plaintext (ticket
+   * suggestions, labels, Pulse and the recording filename) are skipped.
+   */
+  private async generateSealedCallOutputs(
+    call: DbCall,
+    formattedTranscript: string,
+    titleInput: string,
+    conversationId: string,
+    callMessageId: string,
+    sealedTranscript?: SealedTranscript,
+  ): Promise<{ summaryOk: boolean }> {
+    const callId = call.externalId;
+    // A sealed transcript goes to the encryption service as the agent stored it; the prompts
+    // carry only its placeholders. The detailed-summary canvas is built from the reply, as for
+    // every canvas; its citation chips carry segment numbers, filled in by the viewer's browser.
+    const sealed = {
+      workspaceId: call.workspaceId,
+      ...(sealedTranscript ? { transcript: sealedTranscriptInput(sealedTranscript) } : {}),
+    };
+    const threw = (event: string) => (error: unknown): null => {
+      logger.error(`[${callId}] ${event}`, { path: 'live_call', error: error instanceof Error ? error.message : String(error) });
+      return null;
+    };
+    const [aiSummary, generatedTitle, detailedSummary] = await Promise.all([
+      this.generateCallSummary(formattedTranscript, callId, undefined, undefined, { sealed }).catch(threw('generate_summary_threw')),
+      call.title || call.callType === CallType.HEADLESS
+        ? null
+        : this.generateCallTitle(titleInput, callId, undefined, undefined, { sealed }).catch(threw('generate_title_threw')),
+      callDocumentService
+        .generateAndPostDetailedSummary(
+          callId,
+          formattedTranscript,
+          conversationId,
+          undefined,
+          sealedTranscript
+            ? {
+                sealed: {
+                  workspaceId: call.workspaceId,
+                  transcript: sealedTranscriptInput(sealedTranscript),
+                  segmentCount: sealedTranscript.stats.segmentCount ?? sealedTranscript.stats.entryCount,
+                },
+              }
+            : {},
+        )
+        .catch((error) => {
+          logDetailedSummaryFailed(callId, 'unexpected_error', error);
+          return null;
+        }),
+    ]);
+
+    // A rename made while the LLM was working wins.
+    let title = generatedTitle;
+    if (title && (await repositories.calls.findByExternalId(callId))?.title) {
+      logger.info(`[${callId}] ai_title_discarded`, { reason: 'renamed_during_processing', path: 'live_call' });
+      title = null;
+    }
+    const data = { ...(aiSummary ? { aiSummary } : {}), ...(title ? { title } : {}) };
+    if (Object.keys(data).length === 0) {
+      logger.error(`[${callId}] ai_summary_skipped`, { reason: 'generation_failed', path: 'live_call' });
+    } else {
+      try {
+        await runWithDekPassthrough(() => repositories.calls.update(call.id, data));
+        logger.info(`[${callId}] call_record_updated`, {
+          fields_updated: Object.keys(data).join(','),
+          path: 'live_call',
+          engine: 'gateway',
+          // Stored as-is: each must be workspace-DEK ciphertext (ENC:v1|<dekId>|…), never plaintext.
+          stored: Object.fromEntries(
+            Object.entries(data).map(([field, value]) => [field, /^ENC:v\d+\|[^|]+\|/.exec(value)?.[0] ?? 'NOT_CIPHERTEXT']),
+          ),
+        });
+      } catch (error) {
+        logger.error(`[${callId}] call_record_update_failed`, { stage: 'sealed_summary_save', path: 'live_call', error });
+      }
+    }
+
+    // Writes keep ciphertext as it is; passthrough keeps the messages it reads back encrypted.
+    if (aiSummary) {
+      try {
+        await runWithDekPassthrough(() => this.postSummaryAsReply(conversationId, callId, aiSummary));
+      } catch (error) {
+        logger.error(`[${callId}] post_summary_reply_failed`, { stage: 'post_summary_reply', path: 'live_call', error });
+      }
+    }
+    if (title) {
+      try {
+        await processCallWithSummaryTx(callMessageId, title);
+        logger.info(`[${callId}] call_title_updated`, { path: 'live_call' });
+      } catch (error) {
+        logger.error(`[${callId}] call_title_update_failed`, { path: 'live_call', error });
+      }
+    }
+
+    const detailedOk = detailedSummary?.success === true;
+    logger.info(`[${callId}] call_ai_gateway_outputs`, {
+      path: 'live_call',
+      summary: aiSummary ? 'ok' : 'failed',
+      title: call.title ? 'kept' : title ? 'ok' : generatedTitle ? 'discarded' : 'failed',
+      detailedSummary: detailedOk ? 'ok' : 'failed',
+      transcript: sealedTranscript ? 'sealed' : 'plaintext',
+    });
+    if (sealedTranscript) {
+      logger.info(`[${callId}] e2ee: backend_outputs_stored`, {
+        path: 'live_call',
+        // The backend holds the transcript only as the agent sealed it. It does read one reply in
+        // plaintext, the detailed summary's (to build the canvas), and a prompt can make a reply
+        // repeat the transcript: this protects storage and a passive backend, not a compromised one.
+        transcriptHeldByBackend: 'sealed_only',
+        plaintextReplyRead: detailedOk ? 'detailed_summary' : 'none',
+        aiSummaryStored: aiSummary ? (/^ENC:v\d+\|/.test(aiSummary) ? 'ciphertext' : 'PLAINTEXT') : 'none',
+        titleStored: title ? (/^ENC:v\d+\|/.test(title) ? 'ciphertext' : 'PLAINTEXT') : 'none',
+        detailedSummaryCanvas: detailedOk ? 'written' : 'failed',
+      });
+    }
+    if (detailedOk && detailedSummary.rawSummary) {
+      await emitCallSummaryReadyToApp(callId, detailedSummary.rawSummary);
+    }
+    return { summaryOk: aiSummary !== null };
+  }
+
   async postSummaryAsReply(
     conversationId: string,
     callId: string,
@@ -1692,6 +1970,26 @@ export class TranscriptService {
         return;
       }
 
+      // A sealed transcript: compare the header's count with what was last processed.
+      const sealed = await this.loadSealedTranscript(callId).catch((error) => {
+        logger.error(`[${callId}] transcript_reconcile_retrieve_failed`, { error, transcript: 'sealed' });
+        return null;
+      });
+      if (sealed) {
+        const processed = sealedEntryCountProcessed(await repositories.calls.findByExternalId(callId));
+        if (sealed.stats.entryCount <= processed) {
+          logger.info(`[${callId}] transcript_reconcile_skipped`, {
+            reason: 'already_processed',
+            gcs_entry_count: sealed.stats.entryCount,
+            stored_entry_count: processed,
+            transcript: 'sealed',
+          });
+          return;
+        }
+        await this.processCallWithSummary(callId, callMessage.messageId, true);
+        return;
+      }
+
       // What GCS currently holds (whatever the agent streamed before it stopped).
       // Treat a missing/failed fetch as "nothing to reconcile" rather than an error.
       let content: string | null = null;
@@ -1749,6 +2047,8 @@ export class TranscriptService {
     const paths = [
       `transcriptions/${callId}.jsonl`,
       `transcriptions/${callId}_identified.jsonl`,
+      this.sealedTranscriptPath(callId),
+      `transcriptions/${callId}_identified.sealed`,
       `attachments/${callId}_formatted.txt`,
       `attachments/${callId}_identified_formatted.txt`,
     ];
@@ -1787,8 +2087,157 @@ export class TranscriptService {
    * Best-effort: a queue failure is logged, never thrown, so it can run from
    * both the normal tail of processing and the solo-call early exit.
    */
+  /**
+   * processCallWithSummary for a sealed transcript. The backend sees only the header's counts:
+   * the prompts carry the transcript's placeholders and the encryption service fills them in
+   * while sealing the request for the egress proxy, so this needs the gateway.
+   *
+   * Made here: the summary and title (stored as the workspace-DEK ciphertext the gateway returns),
+   * the template choice (read as a fact, never as text) and the detailed-summary canvas (its reply
+   * is read here, as every canvas is; citation chips carry segment numbers, filled in by the
+   * viewer's browser). Not done (each needs the text here): the plaintext transcript attachment,
+   * ticket suggestions, labels, Pulse and search indexing. Viewers open the transcript in the
+   * browser (POST /calls/:callId/sealed-transcript).
+   *
+   * Threat model: the transcript is never stored, logged or held in plaintext by the backend, so
+   * the database, GCS, Redis, logs and a passive backend never have it. A compromised backend
+   * does not get that guarantee: it writes the prompts (a regenerate's custom prompt too) and
+   * reads the detailed summary's reply, so a prompt asking for the transcript would get it back.
+   */
+  private async processSealedTranscript(
+    call: DbCall,
+    conversationId: string,
+    messageId: string,
+    sealedTranscript: SealedTranscript,
+  ): Promise<void> {
+    const callId = call.externalId;
+    const { stats } = sealedTranscript;
+    logger.info(`[${callId}] sealed_transcript_processing`, {
+      entry_count: stats.entryCount,
+      speaker_count: stats.speakerCount,
+      duration_seconds: stats.durationSeconds,
+      chars: stats.charCount,
+    });
+    if (stats.entryCount === 0) {
+      logger.warn(`[${callId}] ai_summary_skipped`, { reason: 'no_transcript_entries', transcript: 'sealed' });
+      return;
+    }
+    // The webhook fires twice and the reconcile once more: only a longer transcript reprocesses.
+    const fresh = await repositories.calls.findByExternalId(callId);
+    const processed = sealedEntryCountProcessed(fresh);
+    if (stats.entryCount <= processed) {
+      logger.info(`[${callId}] transcript_processing_skipped`, {
+        reason: 'already_processed',
+        entry_count: stats.entryCount,
+        stored_entry_count: processed,
+        transcript: 'sealed',
+      });
+      return;
+    }
+    // The transcript file on the call message, as for an unsealed call (whatever the AI does next).
+    await this.attachSealedTranscript(call, conversationId, messageId, sealedTranscript);
+    const aiSkip = await repositories.calls.getPostCallAiSkipReason(call);
+    if (aiSkip.reason) {
+      logger.info(`[${callId}] ai_summary_skipped`, {
+        reason: aiSkip.reason,
+        joined_count: aiSkip.joinedCount,
+        duration_seconds: aiSkip.durationSeconds,
+        transcript: 'sealed',
+      });
+      return;
+    }
+    if (!isGatewayLlmEnabled()) {
+      logger.error(`[${callId}] ai_summary_skipped`, { reason: 'sealed_transcript_needs_gateway', transcript: 'sealed' });
+      return;
+    }
+
+    const transcriptToken = sealedTranscriptPlaceholder(sealedTranscript);
+    let titleInput = transcriptToken;
+    if (call.callOrigin === CallOrigin.CONVERSATION && conversationId) {
+      const conversationMessages = await this.formatConversationMessagesForTitle(conversationId).catch(() => null);
+      if (conversationMessages) {
+        titleInput = `CONVERSATION CONTEXT:\n${conversationMessages}\n\nCALL TRANSCRIPT:\n${transcriptToken}`;
+      }
+    }
+    const { summaryOk } = await this.generateSealedCallOutputs(
+      call,
+      transcriptToken,
+      titleInput,
+      conversationId,
+      messageId,
+      sealedTranscript,
+    );
+    logger.info(`[${callId}] transcript_indexing_skipped`, { reason: 'sealed_transcript' });
+    // Recorded only once the summary is stored: a failed run leaves the version unprocessed, so a
+    // retry makes it (the title is kept once written; the canvas and reply are updated in place).
+    if (!summaryOk) throw new SealedSummaryFailedError(callId);
+    try {
+      await recordCallSealedTranscriptEntryCount(call.id, stats.entryCount);
+    } catch (error) {
+      logger.error(`[${callId}] sealed_entry_count_save_failed`, { error });
+    }
+  }
+
+  /**
+   * The call message's transcript file for a sealed transcript. It holds no text: it points at the
+   * agent's sealed object (`metadata.sealed`, `callId`), which only the viewer's browser opens
+   * (POST /calls/:callId/sealed-transcript); the dashboard never downloads it through the server.
+   * Created once, then updated in place as the transcript grows. Never fails the summary.
+   */
+  private async attachSealedTranscript(
+    call: DbCall,
+    conversationId: string,
+    messageId: string,
+    sealedTranscript: SealedTranscript,
+  ): Promise<void> {
+    const callId = call.externalId;
+    const { stats } = sealedTranscript;
+    try {
+      if (!call.channelId) return;
+      const metadata = {
+        callId,
+        type: 'transcript',
+        sealed: true,
+        duration: Math.round(stats.durationSeconds),
+        participantCount: stats.speakerCount,
+        entryCount: stats.entryCount,
+      };
+      const url = this.sealedTranscriptPath(callId);
+      const existing = await repositories.messageAttachments.findTranscriptByCallId(callId);
+      if (existing) {
+        const version = ((existing.metadata as { version?: number } | null)?.version ?? 1) + 1;
+        await repositories.messageAttachments.update(existing.id, {
+          url,
+          size: stats.charCount,
+          metadata: { ...metadata, version, lastUpdatedAt: new Date().toISOString() },
+        });
+        logger.info(`[${callId}] sealed_transcript_attachment_updated`, { attachment_id: existing.id, version });
+      } else {
+        const attachment = await repositories.messageAttachments.create({
+          entityId: messageId,
+          entityType: AttachmentEntityType.CHAT,
+          originalFilename: 'call_transcript.txt',
+          size: stats.charCount,
+          mimetype: 'text/plain',
+          url,
+          uploadedByUserId: call.createdByUserId,
+          createdBy: call.createdByUserId,
+          storageProvider: config.fileStorage.provider,
+          conversationId,
+          channelId: call.channelId,
+          workspaceId: call.workspaceId,
+          metadata: { ...metadata, version: 1, createdAt: new Date().toISOString() },
+        });
+        logger.info(`[${callId}] sealed_transcript_attachment_created`, { attachment_id: attachment.id });
+      }
+      await repositories.messages.update(messageId, { hasAttachment: true });
+    } catch (error) {
+      logger.error(`[${callId}] sealed_transcript_attachment_failed`, { error });
+    }
+  }
+
   private async queueTranscriptIndexing(
-    call: Pick<Call, 'id' | 'externalId' | 'channelId' | 'createdByUserId'>,
+    call: Pick<DbCall, 'id' | 'externalId' | 'channelId' | 'createdByUserId'>,
   ): Promise<void> {
     try {
       const callChannel = call.channelId
@@ -1822,7 +2271,9 @@ export class TranscriptService {
   async processCallWithSummary(
     callId: string,
     messageId: string,
-    hasTranscript: boolean = true
+    hasTranscript: boolean = true,
+    /** The queue job: rethrow a failed sealed summary so Bull retries it with backoff. */
+    options: { rethrowSealedSummaryFailure?: boolean } = {},
   ): Promise<void> {
     // Serialize processing per call. The room_finished reconcile (deferred ~30s) can still
     // race the agent's transcript-ready webhook — itself fired twice (initial + post-STT-drain)
@@ -1843,11 +2294,13 @@ export class TranscriptService {
       });
       return;
     }
+    // A run (LLM calls) can outlast the TTL: keep the lock held until it ends, so a queue retry
+    // or the reconcile cannot start a second run alongside it.
+    const stopKeepingLock = keepLockAlive(lockHandle, 180);
 
-    // Disabled (LLM)
-    // let pendingDetailedSummary:
-    //   | ReturnType<typeof callDocumentService.generateAndPostDetailedSummary>
-    //   | null = null;
+    let pendingDetailedSummary:
+      | ReturnType<typeof callDocumentService.generateAndPostDetailedSummary>
+      | null = null;
 
     try {
       // Get call details for summary generation and notes posting.
@@ -1893,6 +2346,13 @@ export class TranscriptService {
         return;
       }
 
+      // A sealed transcript (TRANSCRIPT_SEALING_ENABLED) is never read here: only its stats.
+      const sealedTranscript = await this.loadSealedTranscript(callId);
+      if (sealedTranscript) {
+        await this.processSealedTranscript(call, callMessage.conversationId, messageId, sealedTranscript);
+        return;
+      }
+
       // First, process the transcript (existing functionality)
       // Wrap individually so a GCS/DB failure here produces a stage-labelled log rather
       // than the generic process_call_with_summary_failed from the outer catch.
@@ -1918,358 +2378,368 @@ export class TranscriptService {
         return;
       }
 
-      // Disabled (LLM)
-      // // Retrieve and format transcript for AI.
-      // const transcriptContent = await this.retrieveTranscript(callId);
-      // if (!transcriptContent) {
-      //   logger.warn(`[${callId}] ai_summary_skipped`, { reason: 'no_transcript_content' });
-      //   return;
-      // }
+      // With the transit proxy AI outputs are sealed on the egress gateway; without it the
+      // backend calls LiteLLM directly.
+      const engine = isGatewayLlmEnabled() ? 'gateway' : 'direct';
+      logger.info(`[${callId}] call_ai_engine_selected`, { engine, path: 'live_call' });
 
-      // const entries = this.parseTranscriptEntries(transcriptContent);
-      // if (entries.length === 0) {
-      //   logger.warn(`[${callId}] ai_summary_skipped`, { reason: 'no_transcript_entries' });
-      //   return;
-      // }
-      // const formattedTranscript = this.formatTranscript(entries, callId);
+      // Retrieve and format transcript for AI.
+      const transcriptContent = await this.retrieveTranscript(callId);
+      if (!transcriptContent) {
+        logger.warn(`[${callId}] ai_summary_skipped`, { reason: 'no_transcript_content' });
+        return;
+      }
 
-      // // For CONVERSATION origin calls, combine conversation messages with transcript for title
-      // let titleInput = formattedTranscript;
-      // if (call.callOrigin === CallOrigin.CONVERSATION && callMessage.conversationId) {
-      //   const conversationMessages = await this.formatConversationMessagesForTitle(callMessage.conversationId).catch(() => null);
-      //   if (conversationMessages) {
-      //     titleInput = `CONVERSATION CONTEXT:\n${conversationMessages}\n\nCALL TRANSCRIPT:\n${formattedTranscript}`;
-      //   }
-      // }
+      const entries = this.parseTranscriptEntries(transcriptContent);
+      if (entries.length === 0) {
+        logger.warn(`[${callId}] ai_summary_skipped`, { reason: 'no_transcript_entries' });
+        return;
+      }
+      const formattedTranscript = this.formatTranscript(entries, callId);
 
-      // const startTime = Date.now();
+      // For CONVERSATION origin calls, combine conversation messages with transcript for title
+      let titleInput = formattedTranscript;
+      if (call.callOrigin === CallOrigin.CONVERSATION && callMessage.conversationId) {
+        const conversationMessages = await this.formatConversationMessagesForTitle(callMessage.conversationId).catch(() => null);
+        if (conversationMessages) {
+          titleInput = `CONVERSATION CONTEXT:\n${conversationMessages}\n\nCALL TRANSCRIPT:\n${formattedTranscript}`;
+        }
+      }
 
-      // // Skip title generation for HEADLESS recordings - users set title manually via recordings UI
-      // const skipTitleGeneration = call.callType === CallType.HEADLESS;
-      // if (skipTitleGeneration) {
-      //   logger.info(`[${callId}] title_generation_skipped`, { reason: 'headless_recording' });
-      // }
-      // const summaryPromise = this.generateCallSummary(formattedTranscript, callId).catch((err) => {
-      //   logger.error(`[${callId}] generate_summary_threw`, { error: err, stack: err instanceof Error ? err.stack : undefined });
-      //   return null;
-      // });
-      // const callTitlePromise = skipTitleGeneration
-      //   ? Promise.resolve(null)
-      //   : this.generateCallTitle(titleInput, callId).catch((err) => {
-      //     logger.error(`[${callId}] generate_title_threw`, { error: err, stack: err instanceof Error ? err.stack : undefined });
-      //     return null;
-      //   });
-      // const ticketSuggestionsPromise = this.generateTicketSuggestions(formattedTranscript, callId).catch((err) => {
-      //   logger.error(`[${callId}] generate_ticket_suggestions_threw`, { error: err, stack: err instanceof Error ? err.stack : undefined });
-      //   return [];
-      // });
-      // // Recordings already label themselves on the note-taker path; running here
-      // // too would spend a second LLM call on the same tags.
-      // const labelsPromise =
-      //   call.callType === CallType.HEADLESS
-      //     ? Promise.resolve([] as string[])
-      //     : this.generateAndSaveLabels(call, formattedTranscript);
+      if (engine === 'gateway') {
+        await this.generateSealedCallOutputs(call, formattedTranscript, titleInput, callMessage.conversationId, messageId);
+        await this.queueTranscriptIndexing(call);
+        return;
+      }
 
-      // // Start all five post-call LLM operations immediately. Detailed-summary
-      // // streaming remains unchanged; title, summary, and tickets persist their
-      // // own result as soon as it is ready rather than waiting on one another.
-      // pendingDetailedSummary = callDocumentService.generateAndPostDetailedSummary(
-      //   callId,
-      //   formattedTranscript,
-      //   callMessage.conversationId,
-      //   undefined,
-      //   { callTitlePromise },
-      // ).catch((error) => {
-      //   // generateAndPostDetailedSummary logs its own failure exits; reaching
-      //   // here means it threw outside them, so this is the only record.
-      //   logDetailedSummaryFailed(callId, 'unexpected_error', error);
-      //   return { success: false, error: error instanceof Error ? error.message : String(error) };
-      // });
+      const startTime = Date.now();
 
-      // const summaryUiPromise = summaryPromise.then(async (summary) => {
-      //   if (!summary) return null;
-      //   try {
-      //     await repositories.calls.update(call.id, { aiSummary: summary });
-      //     logger.info(`[${callId}] call_record_updated`, { fields_updated: 'aiSummary' });
-      //   } catch (updateError) {
-      //     if (updateError instanceof Prisma.PrismaClientKnownRequestError && updateError.code === 'P2025') {
-      //       logger.warn(`[${callId}] call_deleted_before_summary_save | skipping update`);
-      //       return null;
-      //     }
-      //     logger.error(`[${callId}] call_record_update_failed`, {
-      //       stage: 'call_record_update', error: updateError,
-      //       stack: updateError instanceof Error ? updateError.stack : undefined,
-      //     });
-      //   }
+      // Skip title generation for HEADLESS recordings - users set title manually via recordings UI
+      const skipTitleGeneration = call.callType === CallType.HEADLESS;
+      if (skipTitleGeneration) {
+        logger.info(`[${callId}] title_generation_skipped`, { reason: 'headless_recording' });
+      }
+      const summaryPromise = this.generateCallSummary(formattedTranscript, callId).catch((err) => {
+        logger.error(`[${callId}] generate_summary_threw`, { error: err, stack: err instanceof Error ? err.stack : undefined });
+        return null;
+      });
+      const callTitlePromise = skipTitleGeneration
+        ? Promise.resolve(null)
+        : this.generateCallTitle(titleInput, callId).catch((err) => {
+          logger.error(`[${callId}] generate_title_threw`, { error: err, stack: err instanceof Error ? err.stack : undefined });
+          return null;
+        });
+      const ticketSuggestionsPromise = this.generateTicketSuggestions(formattedTranscript, callId).catch((err) => {
+        logger.error(`[${callId}] generate_ticket_suggestions_threw`, { error: err, stack: err instanceof Error ? err.stack : undefined });
+        return [];
+      });
+      // Recordings already label themselves on the note-taker path; running here
+      // too would spend a second LLM call on the same tags.
+      const labelsPromise =
+        call.callType === CallType.HEADLESS
+          ? Promise.resolve([] as string[])
+          : this.generateAndSaveLabels(call, formattedTranscript);
 
-      //   try {
-      //     await this.postSummaryAsReply(callMessage.conversationId, callId, summary);
-      //   } catch (replyError) {
-      //     logger.error(`[${callId}] post_summary_reply_failed`, {
-      //       stage: 'post_summary_reply', error: replyError,
-      //       stack: replyError instanceof Error ? replyError.stack : undefined,
-      //     });
-      //   }
-      //   return summary;
-      // });
+      // Start all five post-call LLM operations immediately. Detailed-summary
+      // streaming remains unchanged; title, summary, and tickets persist their
+      // own result as soon as it is ready rather than waiting on one another.
+      pendingDetailedSummary = callDocumentService.generateAndPostDetailedSummary(
+        callId,
+        formattedTranscript,
+        callMessage.conversationId,
+        undefined,
+        { callTitlePromise },
+      ).catch((error) => {
+        // generateAndPostDetailedSummary logs its own failure exits; reaching
+        // here means it threw outside them, so this is the only record.
+        logDetailedSummaryFailed(callId, 'unexpected_error', error);
+        return { success: false, error: error instanceof Error ? error.message : String(error) };
+      });
 
-      // const titleUiPromise = callTitlePromise.then(async (title) => {
-      //   if (!title) return null;
-      //   try {
-      //     if (!call.title) {
-      //       await repositories.calls.update(call.id, { title });
-      //       void callRecordingService.updateRecordingFilename(callId, title);
-      //     }
+      const summaryUiPromise = summaryPromise.then(async (summary) => {
+        if (!summary) return null;
+        try {
+          await repositories.calls.update(call.id, { aiSummary: summary });
+          logger.info(`[${callId}] call_record_updated`, { fields_updated: 'aiSummary' });
+        } catch (updateError) {
+          if (updateError instanceof Prisma.PrismaClientKnownRequestError && updateError.code === 'P2025') {
+            logger.warn(`[${callId}] call_deleted_before_summary_save | skipping update`);
+            return null;
+          }
+          logger.error(`[${callId}] call_record_update_failed`, {
+            stage: 'call_record_update', error: updateError,
+            stack: updateError instanceof Error ? updateError.stack : undefined,
+          });
+        }
 
-      //     // Serialize with first-chunk Canvas URL attachment: both merge the
-      //     // call-message metadata, so neither can discard the other's fields.
-      //     await processCallWithSummaryTx(messageId, title);
-      //     logger.info(`[${callId}] call_title_updated`);
-      //   } catch (error) {
-      //     logger.error(`[${callId}] call_title_update_failed`, { error });
-      //   }
-      //   return title;
-      // });
+        try {
+          await this.postSummaryAsReply(callMessage.conversationId, callId, summary);
+        } catch (replyError) {
+          logger.error(`[${callId}] post_summary_reply_failed`, {
+            stage: 'post_summary_reply', error: replyError,
+            stack: replyError instanceof Error ? replyError.stack : undefined,
+          });
+        }
+        return summary;
+      });
 
-      // const ticketsUiPromise = ticketSuggestionsPromise.then(async (ticketSuggestions) => {
-      //   if (ticketSuggestions.length === 0) return ticketSuggestions;
-      //   try {
-      //     await this.postSummaryAsReply(
-      //       callMessage.conversationId, callId, null, ticketSuggestions,
-      //     );
-      //   } catch (ticketError) {
-      //     logger.error(`[${callId}] post_ticket_suggestions_failed`, {
-      //       error: ticketError,
-      //       stack: ticketError instanceof Error ? ticketError.stack : undefined,
-      //     });
-      //   }
-      //   return ticketSuggestions;
-      // });
+      const titleUiPromise = callTitlePromise.then(async (title) => {
+        if (!title) return null;
+        try {
+          if (!call.title) {
+            await repositories.calls.update(call.id, { title });
+            void callRecordingService.updateRecordingFilename(callId, title);
+          }
 
-      // // appendLabels merges, so a label typed mid-processing survives this write.
-      // const labelsUiPromise = labelsPromise.then(async (labelIds) => {
-      //   if (labelIds.length === 0) return labelIds;
-      //   try {
-      //     await repositories.calls.appendLabels(call.id, labelIds);
-      //     logger.info(`[${callId}] call_record_updated`, { fields_updated: 'labels' });
-      //   } catch (error) {
-      //     logger.error(`[${callId}] labels_save_failed`, { error });
-      //   }
-      //   return labelIds;
-      // });
+          // Serialize with first-chunk Canvas URL attachment: both merge the
+          // call-message metadata, so neither can discard the other's fields.
+          await processCallWithSummaryTx(messageId, title);
+          logger.info(`[${callId}] call_title_updated`);
+        } catch (error) {
+          logger.error(`[${callId}] call_title_update_failed`, { error });
+        }
+        return title;
+      });
 
-      // const [summary, title, ticketSuggestions] = await Promise.all([
-      //   summaryUiPromise,
-      //   titleUiPromise,
-      //   ticketsUiPromise,
-      //   labelsUiPromise,
-      // ]);
+      const ticketsUiPromise = ticketSuggestionsPromise.then(async (ticketSuggestions) => {
+        if (ticketSuggestions.length === 0) return ticketSuggestions;
+        try {
+          await this.postSummaryAsReply(
+            callMessage.conversationId, callId, null, ticketSuggestions,
+          );
+        } catch (ticketError) {
+          logger.error(`[${callId}] post_ticket_suggestions_failed`, {
+            error: ticketError,
+            stack: ticketError instanceof Error ? ticketError.stack : undefined,
+          });
+        }
+        return ticketSuggestions;
+      });
 
-      // const duration = Date.now() - startTime;
-      // logger.info(
-      //   `AI generation completed in ${duration}ms. Summary: ${!!summary}, Title: ${!!title}, Tickets: ${ticketSuggestions.length}`
-      // );
+      // appendLabels merges, so a label typed mid-processing survives this write.
+      const labelsUiPromise = labelsPromise.then(async (labelIds) => {
+        if (labelIds.length === 0) return labelIds;
+        try {
+          await repositories.calls.appendLabels(call.id, labelIds);
+          logger.info(`[${callId}] call_record_updated`, { fields_updated: 'labels' });
+        } catch (error) {
+          logger.error(`[${callId}] labels_save_failed`, { error });
+        }
+        return labelIds;
+      });
 
-      // // If ALL three AI calls failed, escalate from per-call warns to a single error so
-      // // an LLM outage affecting every call is immediately visible rather than buried in warns.
-      // const aiFullyFailed = !summary && !title && ticketSuggestions.length === 0;
-      // if (aiFullyFailed) {
-      //   logger.error(`[${callId}] ai_generation_all_failed`, { summary: false, title: false, tickets: 0 });
-      // }
+      const [summary, title, ticketSuggestions] = await Promise.all([
+        summaryUiPromise,
+        titleUiPromise,
+        ticketsUiPromise,
+        labelsUiPromise,
+      ]);
 
-      // if (summary) {
-      //   // Pulse block — completely separate from Xyne tickets.
-      //   // Only activates when the call's channel is in PULSE_ENABLED_CHANNELS.
-      //   if (config.pulse.enabledChannels.length > 0) {
-      //     try {
-      //       // Check if this call's channel is in the Pulse allowlist (by channel ID)
-      //       const isPulseChannel = config.pulse.enabledChannels.includes(call.channelId ?? '');
+      const duration = Date.now() - startTime;
+      logger.info(
+        `AI generation completed in ${duration}ms. Summary: ${!!summary}, Title: ${!!title}, Tickets: ${ticketSuggestions.length}`
+      );
 
-      //       if (isPulseChannel) {
-      //         logger.info(`[Pulse] Channel ${call.channelId} is in allowlist — generating Pulse data for call ${callId}`);
-      //         const pulseGroups = await this.generatePulseData(formattedTranscript, callId);
-      //         const validatedGroups: Array<{
-      //           merchantName: string;
-      //           actionItems: PulseActionItem[];
-      //           orgContext: import('@/services/pulseService').PulseOrgContext;
-      //         }> = [];
+      // If ALL three AI calls failed, escalate from per-call warns to a single error so
+      // an LLM outage affecting every call is immediately visible rather than buried in warns.
+      const aiFullyFailed = !summary && !title && ticketSuggestions.length === 0;
+      if (aiFullyFailed) {
+        logger.error(`[${callId}] ai_generation_all_failed`, { summary: false, title: false, tickets: 0 });
+      }
 
-      //         for (const group of pulseGroups) {
-      //           if (group.actionItems.length > 0) {
-      //             // Validate the merchant exists in Pulse BEFORE showing the UI card.
-      //             const { pulseService } = await import('@/services/pulseService');
-      //             const orgContext = group.merchantName
-      //               ? await pulseService.resolveOrgForMerchant(group.merchantName)
-      //               : null;
+      if (summary) {
+        // Pulse block — completely separate from Xyne tickets.
+        // Only activates when the call's channel is in PULSE_ENABLED_CHANNELS.
+        if (config.pulse.enabledChannels.length > 0) {
+          try {
+            // Check if this call's channel is in the Pulse allowlist (by channel ID)
+            const isPulseChannel = config.pulse.enabledChannels.includes(call.channelId ?? '');
 
-      //             if (orgContext) {
-      //               validatedGroups.push({
-      //                 merchantName: group.merchantName,
-      //                 actionItems: group.actionItems,
-      //                 orgContext,
-      //               });
-      //             } else {
-      //               logger.warn(`[Pulse] Merchant "${group.merchantName}" not found in Pulse — skipping its action items`);
-      //             }
-      //           }
-      //         }
+            if (isPulseChannel) {
+              logger.info(`[Pulse] Channel ${call.channelId} is in allowlist — generating Pulse data for call ${callId}`);
+              const pulseGroups = await this.generatePulseData(formattedTranscript, callId);
+              const validatedGroups: Array<{
+                merchantName: string;
+                actionItems: PulseActionItem[];
+                orgContext: import('@/services/pulseService').PulseOrgContext;
+              }> = [];
 
-      //         if (validatedGroups.length > 0) {
-      //           await this.postPulseTicketsAsMessage(
-      //             callMessage.conversationId,
-      //             callId,
-      //             validatedGroups,
-      //           );
-      //         } else {
-      //           logger.info(`[Pulse] No valid merchant actionables for call ${callId}`);
-      //         }
-      //       } else {
-      //         logger.info(`[Pulse] Channel ${call.channelId} not in allowlist — skipping Pulse for call ${callId}`);
-      //       }
-      //     } catch (err) {
-      //       logger.error(`[Pulse] Failed to post Pulse tickets message for call ${callId}:`, err);
-      //     }
-      //   }
+              for (const group of pulseGroups) {
+                if (group.actionItems.length > 0) {
+                  // Validate the merchant exists in Pulse BEFORE showing the UI card.
+                  const { pulseService } = await import('@/services/pulseService');
+                  const orgContext = group.merchantName
+                    ? await pulseService.resolveOrgForMerchant(group.merchantName)
+                    : null;
 
-      //   if (pendingDetailedSummary) {
-      //     // Clear the fallback reference before awaiting normally. The finally
-      //     // block only drains a task when an earlier return/error bypasses here.
-      //     const detailedSummaryPromise = pendingDetailedSummary;
-      //     pendingDetailedSummary = null;
-      //     try {
-      //       const detailedSummaryResult = await detailedSummaryPromise;
-      //       if (detailedSummaryResult.success) {
-      //         logger.info(`Auto-generated detailed summary for call: ${callId}`);
-      //         // App-scheduled calls get the finished summary pushed to their
-      //         // app's webhook. No-ops for calls no app owns, and never throws.
-      //         await emitCallSummaryReadyToApp(callId, detailedSummaryResult.rawSummary);
-      //       }
-      //       // A failure here was already logged by whichever exit gave up, so
-      //       // there is no second line and the alert counts one per recording.
-      //     } catch (error) {
-      //       logDetailedSummaryFailed(callId, 'unexpected_error', error);
-      //     }
-      //   }
-      // } else {
-      //   // Use error (not warn) so LLM-down conditions generate alertable signal.
-      //   logger.error(`[${callId}] ai_summary_skipped`, { reason: 'generation_failed' });
-      // }
+                  if (orgContext) {
+                    validatedGroups.push({
+                      merchantName: group.merchantName,
+                      actionItems: group.actionItems,
+                      orgContext,
+                    });
+                  } else {
+                    logger.warn(`[Pulse] Merchant "${group.merchantName}" not found in Pulse — skipping its action items`);
+                  }
+                }
+              }
+
+              if (validatedGroups.length > 0) {
+                await this.postPulseTicketsAsMessage(
+                  callMessage.conversationId,
+                  callId,
+                  validatedGroups,
+                );
+              } else {
+                logger.info(`[Pulse] No valid merchant actionables for call ${callId}`);
+              }
+            } else {
+              logger.info(`[Pulse] Channel ${call.channelId} not in allowlist — skipping Pulse for call ${callId}`);
+            }
+          } catch (err) {
+            logger.error(`[Pulse] Failed to post Pulse tickets message for call ${callId}:`, err);
+          }
+        }
+
+        if (pendingDetailedSummary) {
+          // Clear the fallback reference before awaiting normally. The finally
+          // block only drains a task when an earlier return/error bypasses here.
+          const detailedSummaryPromise = pendingDetailedSummary;
+          pendingDetailedSummary = null;
+          try {
+            const detailedSummaryResult = await detailedSummaryPromise;
+            if (detailedSummaryResult.success) {
+              logger.info(`Auto-generated detailed summary for call: ${callId}`);
+              // App-scheduled calls get the finished summary pushed to their
+              // app's webhook. No-ops for calls no app owns, and never throws.
+              await emitCallSummaryReadyToApp(callId, detailedSummaryResult.rawSummary);
+            }
+            // A failure here was already logged by whichever exit gave up, so
+            // there is no second line and the alert counts one per recording.
+          } catch (error) {
+            logDetailedSummaryFailed(callId, 'unexpected_error', error);
+          }
+        }
+      } else {
+        // Use error (not warn) so LLM-down conditions generate alertable signal.
+        logger.error(`[${callId}] ai_summary_skipped`, { reason: 'generation_failed' });
+      }
       // Queue Vespa indexing for the transcript (using call.id as the identifier)
       await this.queueTranscriptIndexing(call);
 
     } catch (error) {
       logger.error(`[${callId}] process_call_with_summary_failed`, { error: error, stack: error instanceof Error ? error.stack : undefined });
+      if (error instanceof SealedSummaryFailedError && options.rethrowSealedSummaryFailure) throw error;
       // Don't re-throw - the transcript was already processed successfully
     } finally {
-      // Disabled (LLM)
-      // // Once started, keep the per-call lock until detailed generation settles.
-      // // This covers early returns (for example, a concurrently deleted call)
-      // // without leaving an unobserved stream racing the next reconciliation.
-      // if (pendingDetailedSummary) {
-      //   try {
-      //     await pendingDetailedSummary;
-      //   } catch (error) {
-      //     logger.error(`[${callId}] detailed_summary_background_drain_failed`, {
-      //       error,
-      //       stack: error instanceof Error ? error.stack : undefined,
-      //     });
-      //   }
-      // }
+      // Once started, keep the per-call lock until detailed generation settles.
+      // This covers early returns (for example, a concurrently deleted call)
+      // without leaving an unobserved stream racing the next reconciliation.
+      if (pendingDetailedSummary) {
+        try {
+          await pendingDetailedSummary;
+        } catch (error) {
+          logger.error(`[${callId}] detailed_summary_background_drain_failed`, {
+            error,
+            stack: error instanceof Error ? error.stack : undefined,
+          });
+        }
+      }
+      stopKeepingLock();
       await releaseLock(lockHandle);
     }
   }
 
-  // Disabled (LLM)
-  // /**
-  //  * Posts a dedicated bot message for Pulse actionables.
-  //  * Uses the same YAML frontmatter pattern as Xyne ticket suggestions so the
-  //  * frontend can parse + track which items have been sent to Pulse.
-  //  *
-  //  * Frontmatter shape:
-  //  *   pulseItems:
-  //  *     - itemId: <uuid>
-  //  *       content: <action item text>
-  //  *       assignee: <email>
-  //  *   pulseSent:    # moved here after user creates the actionable
-  //  *     - ...
-  //  */
-  // private async postPulseTicketsAsMessage(
-  //   conversationId: string,
-  //   callId: string,
-  //   validatedGroups: Array<{
-  //     merchantName: string;
-  //     actionItems: PulseActionItem[];
-  //     orgContext: import('@/services/pulseService').PulseOrgContext;
-  //   }>,
-  // ): Promise<void> {
-  //   // Get conversation to retrieve workspaceId
-  //   const conversation = await repositories.conversations.findById(conversationId);
-  //   if (!conversation) {
-  //     logger.error('[Pulse] Conversation not found — cannot post Pulse tickets message');
-  //     return;
-  //   }
+  /**
+   * Posts a dedicated bot message for Pulse actionables.
+   * Uses the same YAML frontmatter pattern as Xyne ticket suggestions so the
+   * frontend can parse + track which items have been sent to Pulse.
+   *
+   * Frontmatter shape:
+   *   pulseItems:
+   *     - itemId: <uuid>
+   *       content: <action item text>
+   *       assignee: <email>
+   *   pulseSent:    # moved here after user creates the actionable
+   *     - ...
+   */
+  private async postPulseTicketsAsMessage(
+    conversationId: string,
+    callId: string,
+    validatedGroups: Array<{
+      merchantName: string;
+      actionItems: PulseActionItem[];
+      orgContext: import('@/services/pulseService').PulseOrgContext;
+    }>,
+  ): Promise<void> {
+    // Get conversation to retrieve workspaceId
+    const conversation = await repositories.conversations.findById(conversationId);
+    if (!conversation) {
+      logger.error('[Pulse] Conversation not found — cannot post Pulse tickets message');
+      return;
+    }
 
-  //   // Get channel to retrieve workspaceId
-  //   const channel = await db.channel.findUnique({
-  //     where: { id: conversation.channelId },
-  //     select: { workspaceId: true }
-  //   });
-  //   if (!channel?.workspaceId) {
-  //     logger.error('[Pulse] Channel workspace not found — cannot post Pulse tickets message');
-  //     return;
-  //   }
+    // Get channel to retrieve workspaceId
+    const channel = await db.channel.findUnique({
+      where: { id: conversation.channelId },
+      select: { workspaceId: true }
+    });
+    if (!channel?.workspaceId) {
+      logger.error('[Pulse] Channel workspace not found — cannot post Pulse tickets message');
+      return;
+    }
 
-  //   const xyneAutomaticBot = await unifiedBotUserService.getBotByBotId('xyne-automatic', channel.workspaceId);
-  //   if (!xyneAutomaticBot) {
-  //     logger.error('[Pulse] xyne-automatic bot not found — cannot post Pulse tickets message');
-  //     return;
-  //   }
+    const xyneAutomaticBot = await unifiedBotUserService.getBotByBotId('xyne-automatic', channel.workspaceId);
+    if (!xyneAutomaticBot) {
+      logger.error('[Pulse] xyne-automatic bot not found — cannot post Pulse tickets message');
+      return;
+    }
 
-  //   const merchants = validatedGroups.map((g, idx) => ({
-  //     id: `m${idx + 1}`,
-  //     name: g.merchantName,
-  //     orgId: g.orgContext.orgId,
-  //     merchantId: g.orgContext.merchantId,
-  //     productId: g.orgContext.productId,
-  //   }));
+    const merchants = validatedGroups.map((g, idx) => ({
+      id: `m${idx + 1}`,
+      name: g.merchantName,
+      orgId: g.orgContext.orgId,
+      merchantId: g.orgContext.merchantId,
+      productId: g.orgContext.productId,
+    }));
 
-  //   const pulseItems = validatedGroups.flatMap((g, gIdx) =>
-  //     g.actionItems.map((item) => ({
-  //       itemId: randomUUID(),
-  //       merchantId: `m${gIdx + 1}`,
-  //       content: item.content,
-  //       assignee: item.assignee,
-  //     }))
-  //   );
+    const pulseItems = validatedGroups.flatMap((g, gIdx) =>
+      g.actionItems.map((item) => ({
+        itemId: randomUUID(),
+        merchantId: `m${gIdx + 1}`,
+        content: item.content,
+        assignee: item.assignee,
+      }))
+    );
 
-  //   const frontmatterData = {
-  //     merchants,
-  //     pulseItems,
-  //   };
+    const frontmatterData = {
+      merchants,
+      pulseItems,
+    };
 
-  //   const content = '---\n' + yaml.dump(frontmatterData) + '---\n\n## Suggested Pulse Actionables';
+    const content = '---\n' + yaml.dump(frontmatterData) + '---\n\n## Suggested Pulse Actionables';
 
-  //   await repositories.messages.create({
-  //     conversationId,
-  //     senderId: xyneAutomaticBot.id,
-  //     content,
-  //     msgType: MessageType.BOT,
-  //     showInChannel: false,
-  //     metadata: {
-  //       messageSubtype: 'pulse_actionables',
-  //       callId,
-  //       isAiGenerated: true,
-  //       contentFormat: 'markdown',
-  //       hasPulseItems: true,
-  //       pulseItemCount: pulseItems.length,
-  //     },
-  //   });
+    await repositories.messages.create({
+      conversationId,
+      senderId: xyneAutomaticBot.id,
+      content,
+      msgType: MessageType.BOT,
+      showInChannel: false,
+      metadata: {
+        messageSubtype: 'pulse_actionables',
+        callId,
+        isAiGenerated: true,
+        contentFormat: 'markdown',
+        hasPulseItems: true,
+        pulseItemCount: pulseItems.length,
+      },
+    });
 
-  //   await repositories.conversations.incrementReplyCount(conversationId);
-  //   logger.info(
-  //     `[Pulse] Posted consolidated Pulse actionables message for call ${callId} (${merchants.length} merchants)`
-  //   );
-  // }
+    await repositories.conversations.incrementReplyCount(conversationId);
+    logger.info(
+      `[Pulse] Posted consolidated Pulse actionables message for call ${callId} (${merchants.length} merchants)`
+    );
+  }
 }
 
 export const transcriptService = new TranscriptService();

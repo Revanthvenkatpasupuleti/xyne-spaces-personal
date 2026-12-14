@@ -30,23 +30,24 @@ jobs:
     env:
       NODE_OPTIONS: "--max-old-space-size=8192"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 2
+          persist-credentials: false
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
       # Early exit: skip every step below when nothing this job builds changed
       # (pull requests, and mobile-only merge queue entries; push always runs).
       # The action is pinned to main so a PR cannot edit it to skip its own checks.
       - name: Check if affected
         id: affected
-        uses: juspay/xyne-spaces/.github/actions/ci-affected@main
+        uses: $/.github/actions/ci-affected
         with:
           package: xyne-spaces-backend
-          extra-paths: apps/backend/eslint-rules scripts/validate-zero-column-parity.mjs
+          extra-paths: apps/backend/eslint-rules scripts/validate-zero-column-parity.mjs scripts/validate-unreadable-boundaries.sh scripts/validate-no-acl-bypass.sh scripts/validate-mutator-contracts.mjs scripts/validate-api-contracts.mjs packages/shared/src/zero/mutators.ts
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         if: steps.affected.outputs.run == 'true' && vars.USE_SELF_HOSTED_CI != 'true'
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -61,16 +62,19 @@ jobs:
       - name: Authenticate to GCP (npm mirror)
         id: gcp-auth
         if: steps.affected.outputs.run == 'true' && vars.USE_SELF_HOSTED_CI == 'true'
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
         with:
           credentials_json: ${{ secrets.NPM_MIRROR_SA_KEY }}
           token_format: access_token
+          create_credentials_file: false
 
       - name: Configure pnpm for Artifact Registry npm mirror
         if: steps.affected.outputs.run == 'true' && vars.USE_SELF_HOSTED_CI == 'true'
+        env:
+          NPM_MIRROR_TOKEN: ${{ steps.gcp-auth.outputs.access_token }}
         run: |
           pnpm config set registry "https://asia-south1-npm.pkg.dev/xyne-infra-external/npm-mirror/"
-          echo "//asia-south1-npm.pkg.dev/xyne-infra-external/npm-mirror/:_authToken=${{ steps.gcp-auth.outputs.access_token }}" >> .npmrc
+          echo "//asia-south1-npm.pkg.dev/xyne-infra-external/npm-mirror/:_authToken=${NPM_MIRROR_TOKEN}" >> .npmrc
 
       # TEST: higher network concurrency against our own mirror (same
       # region, low-latency, under our control) — default 16 is tuned for
@@ -97,10 +101,67 @@ jobs:
         if: steps.affected.outputs.run == 'true'
         run: node scripts/validate-zero-column-parity.mjs --ci-mode
 
+      # The same guards as the backend prebuild, run here on their own so that editing
+      # apps/backend/package.json cannot take them out of CI. This file is owned in CODEOWNERS.
+      - name: ACL, unreadable boundary, mutator and API contract guards
+        if: steps.affected.outputs.run == 'true'
+        run: |
+          bash scripts/validate-no-acl-bypass.sh
+          bash scripts/validate-unreadable-boundaries.sh
+          node scripts/validate-mutator-contracts.mjs
+          node scripts/validate-api-contracts.mjs
+
       # backend lint intentionally omitted (~259 pre-existing errors — separate cleanup).
       - name: Typecheck + build
         if: steps.affected.outputs.run == 'true'
         run: pnpm --filter xyne-spaces-backend run build
+
+  # ---------------------------------------------------------------------------
+  # Transcription agent (Python): its pytest tests (`make agent-checks`), with
+  # the image's hash-pinned requirements plus the dev group (pytest).
+  # ---------------------------------------------------------------------------
+  transcription-agent:
+    name: Transcription agent checks
+    runs-on: ${{ vars.USE_SELF_HOSTED_CI == 'true' && 'ci-cluster-github-runners-mini' || 'ubuntu-latest' }}
+    defaults:
+      run:
+        working-directory: apps/backend/python-agent
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # Not a pnpm package, so not ci-affected: on a pull request, skip when the
+      # agent's directory did not change (the checkout is a merge commit; HEAD^1 is the base).
+      - name: Check if affected
+        id: affected
+        working-directory: .
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && base=$(git rev-parse --verify -q HEAD^1) \
+            && git diff --quiet "$base" HEAD -- apps/backend/python-agent; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        if: steps.affected.outputs.run == 'true'
+        with:
+          python-version: "3.11"
+          # pip's download cache, keyed on the pinned requirements (hashes are still checked).
+          cache: pip
+          cache-dependency-path: apps/backend/python-agent/requirements*.txt
+
+      - name: Install
+        if: steps.affected.outputs.run == 'true'
+        run: |
+          pip install --require-hashes -r requirements.txt
+          pip install --require-hashes -r requirements-dev.txt
+
+      - name: Checks
+        if: steps.affected.outputs.run == 'true'
+        run: python -m pytest -q tests
 
   # ---------------------------------------------------------------------------
   # Dashboard: depends on @xyne/shared and @xyne/icons, consumed from dist/.
@@ -118,22 +179,23 @@ jobs:
     env:
       NODE_OPTIONS: "--max-old-space-size=8192"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 2
+          persist-credentials: false
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
       # Early exit: skip every step below when nothing this job builds changed
       # (pull requests, and mobile-only merge queue entries; push always runs).
       # The action is pinned to main so a PR cannot edit it to skip its own checks.
       - name: Check if affected
         id: affected
-        uses: juspay/xyne-spaces/.github/actions/ci-affected@main
+        uses: $/.github/actions/ci-affected
         with:
           package: xyne-spaces-dashboard
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         if: steps.affected.outputs.run == 'true' && vars.USE_SELF_HOSTED_CI != 'true'
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -144,16 +206,19 @@ jobs:
       - name: Authenticate to GCP (npm mirror)
         id: gcp-auth
         if: steps.affected.outputs.run == 'true' && vars.USE_SELF_HOSTED_CI == 'true'
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
         with:
           credentials_json: ${{ secrets.NPM_MIRROR_SA_KEY }}
           token_format: access_token
+          create_credentials_file: false
 
       - name: Configure pnpm for Artifact Registry npm mirror
         if: steps.affected.outputs.run == 'true' && vars.USE_SELF_HOSTED_CI == 'true'
+        env:
+          NPM_MIRROR_TOKEN: ${{ steps.gcp-auth.outputs.access_token }}
         run: |
           pnpm config set registry "https://asia-south1-npm.pkg.dev/xyne-infra-external/npm-mirror/"
-          echo "//asia-south1-npm.pkg.dev/xyne-infra-external/npm-mirror/:_authToken=${{ steps.gcp-auth.outputs.access_token }}" >> .npmrc
+          echo "//asia-south1-npm.pkg.dev/xyne-infra-external/npm-mirror/:_authToken=${NPM_MIRROR_TOKEN}" >> .npmrc
 
       # TEST: higher network concurrency against our own mirror — see the same
       # comment on the backend job above.
@@ -178,9 +243,13 @@ jobs:
         if: steps.affected.outputs.run == 'true'
         run: pnpm --filter xyne-spaces-dashboard run format:check
 
+      - name: Tailwind v4 class check
+        if: steps.affected.outputs.run == 'true'
+        run: pnpm check:tailwind-v4
+
       - name: Restore tsc incremental state
         if: steps.affected.outputs.run == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: apps/dashboard/node_modules/.tmp/tsconfig.app.tsbuildinfo
           key: dashboard-tsbuildinfo-${{ runner.os }}-${{ github.sha }}
@@ -206,18 +275,19 @@ jobs:
       # Gauge workers; forwarded into the automation container by the runner.
       PARALLEL: 5
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 2
+          persist-credentials: false
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
       # Skips the suite only when a PR or merge queue entry touches nothing but
       # mobile and standalone claw code (neither is in the test stack); any other
       # change runs it, including claw code inside backend/dashboard.
       - name: Check if affected
         id: affected
-        uses: juspay/xyne-spaces/.github/actions/ci-affected@main
+        uses: $/.github/actions/ci-affected
         with:
           package: xyne-automation
           ignore-paths: >-
@@ -225,14 +295,15 @@ jobs:
             apps/xyne-claw/
             apps/xyne-claw-auth/
             packages/xyne-claw-shared/
-            packages/xyne-claw-mcp/
-            packages/xyne-claw-pi-plugin/
+            packages/xyne-claw-mcp-common/
+            apps/xyne-claw-mcp-service/
             claw-deployments/
             helm-charts/charts/xyne-claw/
             helm-charts/charts/xyne-claw-auth/
             helm-charts/charts/xyne-claw-auth-frontend/
+            helm-charts/charts/xyne-claw-mcp-service/
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         if: steps.affected.outputs.run == 'true'
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -321,22 +392,23 @@ jobs:
     name: xyne-claw typecheck
     runs-on: ${{ vars.USE_SELF_HOSTED_CI == 'true' && 'ci-cluster-github-runners-mini' || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 2
+          persist-credentials: false
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
       # Early exit: skip every step below when nothing this job builds changed
       # (pull requests, and mobile-only merge queue entries; push always runs).
       # The action is pinned to main so a PR cannot edit it to skip its own checks.
       - name: Check if affected
         id: affected
-        uses: juspay/xyne-spaces/.github/actions/ci-affected@main
+        uses: $/.github/actions/ci-affected
         with:
           package: xyne-claw
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         if: steps.affected.outputs.run == 'true' && vars.USE_SELF_HOSTED_CI != 'true'
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -345,16 +417,19 @@ jobs:
       - name: Authenticate to GCP (npm mirror)
         id: gcp-auth
         if: steps.affected.outputs.run == 'true' && vars.USE_SELF_HOSTED_CI == 'true'
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
         with:
           credentials_json: ${{ secrets.NPM_MIRROR_SA_KEY }}
           token_format: access_token
+          create_credentials_file: false
 
       - name: Configure pnpm for Artifact Registry npm mirror
         if: steps.affected.outputs.run == 'true' && vars.USE_SELF_HOSTED_CI == 'true'
+        env:
+          NPM_MIRROR_TOKEN: ${{ steps.gcp-auth.outputs.access_token }}
         run: |
           pnpm config set registry "https://asia-south1-npm.pkg.dev/xyne-infra-external/npm-mirror/"
-          echo "//asia-south1-npm.pkg.dev/xyne-infra-external/npm-mirror/:_authToken=${{ steps.gcp-auth.outputs.access_token }}" >> .npmrc
+          echo "//asia-south1-npm.pkg.dev/xyne-infra-external/npm-mirror/:_authToken=${NPM_MIRROR_TOKEN}" >> .npmrc
 
       - name: Install dependencies
         if: steps.affected.outputs.run == 'true'
@@ -365,6 +440,7 @@ jobs:
           ${{ vars.USE_SELF_HOSTED_CI == 'true' && '--network-concurrency 64' || '' }}
           --filter xyne-claw...
 
+      # xyne-claw-shared's MCP plumbing (src/mcp/) reads @xyne/shared from dist/.
       - name: Typecheck xyne-claw-shared
         if: steps.affected.outputs.run == 'true'
         run: pnpm --filter xyne-claw-shared run typecheck
@@ -378,21 +454,22 @@ jobs:
     name: Mobile checks
     runs-on: ${{ vars.USE_SELF_HOSTED_CI == 'true' && 'ci-cluster-github-runners-mini' || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 2
+          persist-credentials: false
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
       # apps/mobile is outside the root workspace, so it is matched by path.
       - name: Check if affected
         id: affected
-        uses: juspay/xyne-spaces/.github/actions/ci-affected@main
+        uses: $/.github/actions/ci-affected
         with:
           package: "@xyne/shared"
           extra-paths: apps/mobile
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         if: steps.affected.outputs.run == 'true' && vars.USE_SELF_HOSTED_CI != 'true'
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -408,13 +485,16 @@ jobs:
         with:
           credentials_json: ${{ secrets.NPM_MIRROR_SA_KEY }}
           token_format: access_token
+          create_credentials_file: false
 
       # User-level config: apps/mobile is its own workspace and ignores the root .npmrc.
       - name: Configure pnpm for Artifact Registry npm mirror
         if: steps.affected.outputs.run == 'true' && vars.USE_SELF_HOSTED_CI == 'true'
+        env:
+          NPM_MIRROR_TOKEN: ${{ steps.gcp-auth.outputs.access_token }}
         run: |
           pnpm config set registry "https://asia-south1-npm.pkg.dev/xyne-infra-external/npm-mirror/"
-          pnpm config set "//asia-south1-npm.pkg.dev/xyne-infra-external/npm-mirror/:_authToken" "${{ steps.gcp-auth.outputs.access_token }}"
+          pnpm config set "//asia-south1-npm.pkg.dev/xyne-infra-external/npm-mirror/:_authToken" "${NPM_MIRROR_TOKEN}"
 
       - name: Install + build @xyne/shared
         if: steps.affected.outputs.run == 'true'
@@ -458,7 +538,9 @@ jobs:
     env:
       GITLEAKS_VERSION: "8.30.1"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Install gitleaks
         run: |
@@ -504,7 +586,9 @@ jobs:
       # secrets handled by gitleaks; scan deps (vuln) + IaC (misconfig) only.
       TRIVY_SCANNERS: "vuln,misconfig"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Install Trivy
         run: |
@@ -523,7 +607,7 @@ jobs:
       # Vulnerability DB (~few hundred MB) changes ~every 6h; cache it per day so
       # reruns don't re-download. A cache miss just downloads fresh — never fatal.
       - name: Cache Trivy DB
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/trivy
           key: trivy-db-${{ github.run_id }}
@@ -544,7 +628,7 @@ jobs:
 
       - name: Upload Trivy report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: trivy-fs-report
           path: security-reports/trivy-fs.json

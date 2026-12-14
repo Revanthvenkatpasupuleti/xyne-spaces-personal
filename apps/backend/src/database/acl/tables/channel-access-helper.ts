@@ -1,4 +1,5 @@
-import { Prisma, PrismaClient } from '@prisma/client';import { GuestEntity, CanvasVisibility, ChannelVisibility } from '@xyne/shared';import type { ACLContext } from '../base-acl'
+import { Prisma } from '@prisma/client';import { GuestEntity, CanvasVisibility, ChannelVisibility, FormContextType } from '@xyne/shared';import type { ACLContext } from '../base-acl'
+import type { Db } from '@/database/db';
 
 type GuestScope = {
   workspaceId: string
@@ -23,7 +24,7 @@ export function denyGuestWhere(
 }
 
 async function getGuestScopeData(
-  prisma: PrismaClient,
+  prisma: Db,
   scope: GuestScope
 ): Promise<{
   directChannelIds: string[]
@@ -70,7 +71,7 @@ async function getGuestScopeData(
 }
 
 export async function getGuestAccessibleChannelIds(
-  prisma: PrismaClient,
+  prisma: Db,
   workspaceId: string,
   userId: string
 ): Promise<string[]> {
@@ -90,7 +91,7 @@ export async function getGuestAccessibleChannelIds(
  * sync layer. Returns false for non-guests, who are gated by their own rules.
  */
 export async function hasGuestChannelAccess(
-  prisma: PrismaClient,
+  prisma: Db,
   ctx: ACLContext,
   channelId: string
 ): Promise<boolean> {
@@ -116,7 +117,7 @@ export async function hasGuestChannelAccess(
 }
 
 export async function getAccessibleChannelIds(
-  prisma: PrismaClient,
+  prisma: Db,
   userId: string,
   ctx?: Pick<ACLContext, 'role' | 'workspaceId'>
 ): Promise<string[]> {
@@ -136,52 +137,29 @@ export async function getAccessibleChannelIds(
   ])
 }
 
-export async function getAccessibleConversationIds(
-  prisma: PrismaClient,
-  userId: string,
-  ctx?: Pick<ACLContext, 'role' | 'workspaceId'>
-): Promise<string[]> {
-  const accessibleChannelIds = await getAccessibleChannelIds(prisma, userId, ctx)
-  if (!accessibleChannelIds.length) {
-    return []
-  }
-
-  const conversations = await prisma.conversation.findMany({
-    where: { channelId: { in: accessibleChannelIds } },
-    select: { conversationId: true },
-  })
-
-  return conversations.map((entry) => entry.conversationId)
-}
-
-export async function getAccessibleTicketIds(
-  prisma: PrismaClient,
-  userId: string,
-  ctx?: Pick<ACLContext, 'role' | 'workspaceId'>
-): Promise<string[]> {
-  const accessibleConversationIds = await getAccessibleConversationIds(prisma, userId, ctx)
-  if (!accessibleConversationIds.length) {
-    return []
-  }
-
-  const tickets = await prisma.ticket.findMany({
-    where: { conversationId: { in: accessibleConversationIds } },
-    select: { id: true },
-  })
-
-  return tickets.map((entry) => entry.id)
+/**
+ * The tickets a guest can reach: those in one of the guest's channels, as the Zero guest ACL does. A
+ * filter, not an id list: a big support channel holds more ticket ids than Postgres allows bind
+ * variables (32767) in one statement.
+ */
+export async function guestTicketWhere(
+  prisma: Db,
+  ctx: Pick<ACLContext, 'userId'> & { workspaceId: string }
+): Promise<Prisma.TicketWhereInput> {
+  const channelIds = await getGuestAccessibleChannelIds(prisma, ctx.workspaceId, ctx.userId)
+  return { channelId: { in: channelIds } }
 }
 
 /**
  * Read predicate for every ticket-shaped table: same workspace, and the ticket's channel is
- * PUBLIC or the caller participates. Guests use `getAccessibleTicketIds` instead.
+ * PUBLIC or the caller participates. Guests use `guestTicketWhere` instead.
  *
  * Keep identical to TicketsACL.canSelect in packages/shared/src/zero/acl/tables/tickets-acl.ts,
  * which is what the UI reads through — the two share no code and nothing catches drift.
  * The PUBLIC arm is unconditional, matching ChannelsACL / MessagesACL / EmailsACL.
  */
 export async function accessibleTicketWhere(
-  _prisma: PrismaClient,
+  _prisma: Db,
   ctx: Pick<ACLContext, 'userId' | 'workspaceId'>
 ): Promise<Prisma.TicketWhereInput> {
   return {
@@ -195,44 +173,80 @@ export async function accessibleTicketWhere(
   }
 }
 
-export async function getAccessibleWorkflowIds(
-  prisma: PrismaClient,
-  userId: string,
-  ctx?: Pick<ACLContext, 'role' | 'workspaceId'>
-): Promise<string[]> {
-  const accessibleTicketIds = await getAccessibleTicketIds(prisma, userId, ctx)
-  if (!accessibleTicketIds.length) {
-    return []
+/**
+ * Tickets whose tags, timeline and merge links the caller may write: the ones TicketsACL lets them
+ * edit, so a change that spans these tables is allowed or refused as a whole. Guests also keep the
+ * tickets they reach by participating in a channel.
+ */
+export async function writableTicketWhere(
+  prisma: Db,
+  ctx: Pick<ACLContext, 'userId' | 'workspaceId' | 'role'>
+): Promise<Prisma.TicketWhereInput> {
+  if (!isGuestContext(ctx)) return accessibleTicketWhere(prisma, ctx)
+
+  const participates = { participants: { some: { userId: ctx.userId } } }
+  return {
+    workspaceId: ctx.workspaceId,
+    OR: [
+      await guestTicketWhere(prisma, ctx),
+      { channel: { visibility: ChannelVisibility.PRIVATE, ...participates } },
+      {
+        channel: {
+          visibility: ChannelVisibility.PUBLIC,
+          project: { channels: { some: { visibility: ChannelVisibility.PUBLIC, ...participates } } },
+        },
+      },
+    ],
   }
-
-  const workflows = await prisma.workflow.findMany({
-    where: { ticketId: { in: accessibleTicketIds } },
-    select: { id: true },
-  })
-
-  return workflows.map((entry) => entry.id)
 }
 
-export async function getAccessibleWorkflowExecutionIds(
-  prisma: PrismaClient,
-  userId: string,
-  ctx?: Pick<ACLContext, 'role' | 'workspaceId'>
+/**
+ * Forms a guest may read: those of the boards linked to a channel they can access, bound to the
+ * board, to one of its stages, or to a move between them. Mirrors guestFormContextMappingWhere in
+ * packages/shared/src/zero/acl/core/guest-acl-utils.ts, plus the move's form, whose answers are
+ * saved as the guest.
+ */
+export async function getGuestAccessibleFormIds(
+  prisma: Db,
+  workspaceId: string,
+  userId: string
 ): Promise<string[]> {
-  const accessibleWorkflowIds = await getAccessibleWorkflowIds(prisma, userId, ctx)
-  if (!accessibleWorkflowIds.length) {
-    return []
-  }
+  const channelIds = await getGuestAccessibleChannelIds(prisma, workspaceId, userId)
+  if (!channelIds.length) return []
 
-  const executions = await prisma.workflowExecution.findMany({
-    where: { workflowId: { in: accessibleWorkflowIds } },
-    select: { id: true },
+  const boards = await prisma.board.findMany({
+    where: {
+      workspaceId,
+      channelMappings: { some: { channelId: { in: channelIds } } },
+    },
+    select: { id: true, stages: { select: { id: true } } },
   })
+  if (!boards.length) return []
 
-  return executions.map((entry) => entry.id)
+  const boardIds = boards.map((entry) => entry.id)
+  const stageIds = boards.flatMap((entry) => entry.stages.map((stage) => stage.id))
+  const [mappings, transitions] = await Promise.all([
+    prisma.formContextMapping.findMany({
+      where: {
+        workspaceId,
+        OR: [
+          { contextType: FormContextType.BOARD, contextId: { in: boardIds } },
+          { contextId: { in: stageIds } },
+        ],
+      },
+      select: { formId: true },
+    }),
+    prisma.stageTransition.findMany({
+      where: { workspaceId, boardId: { in: boardIds }, formId: { not: null } },
+      select: { formId: true },
+    }),
+  ])
+
+  return unique([...mappings, ...transitions].map((entry) => entry.formId))
 }
 
 export async function getGuestVisibleUserIds(
-  prisma: PrismaClient,
+  prisma: Db,
   workspaceId: string,
   userId: string
 ): Promise<string[]> {
@@ -253,7 +267,7 @@ export async function getGuestVisibleUserIds(
 }
 
 export async function getGuestAccessibleCanvasIds(
-  prisma: PrismaClient,
+  prisma: Db,
   workspaceId: string,
   userId: string
 ): Promise<string[]> {

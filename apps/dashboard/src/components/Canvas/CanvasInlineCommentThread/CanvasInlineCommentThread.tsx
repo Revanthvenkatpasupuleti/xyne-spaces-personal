@@ -8,6 +8,11 @@ import { toast } from 'sonner';
 import { useAuth } from '../../../hooks/useAuth';
 import { useCachedQuery } from '../../../hooks/useCachedQuery';
 import { useMentionSearch } from '../../../hooks/useMentionSearch';
+import {
+  renderCanvasCommentChannelReferences,
+  useCanvasCommentChannelNames,
+  useCanvasCommentChannelPicker,
+} from '../useCanvasCommentChannelPicker';
 import { useUsers } from '../../../hooks/useUsers';
 import { useZero } from '../../../hooks/useZero';
 import { queries } from '../../../zero/queries';
@@ -16,6 +21,8 @@ import { cn } from '../../../utils/classNames';
 import { getUserDisplayName } from '../../../utils/userDisplayName';
 import { logger, Event } from '../../../utils/logger';
 import { apiInstance } from '../../../services/clients/apiClient';
+import { anchorTextToStore } from '../../../utils/canvasDbSnapshot';
+import { useOpenedAnchorText } from '../../../hooks/useCanvasDbSnapshot';
 import { MentionRenderer } from '../../Chat/RenderMessageWithHTML/RenderMessageWithHTML';
 import Avatar from '../../ui/Avatar/Avatar';
 import { InputBox } from '../../ui/InputBox';
@@ -25,6 +32,7 @@ import { formatRelativeCommentTime } from '../canvasCommentTime';
 import { CanvasCommentDeleteDialog } from '../CanvasCommentDeleteDialog';
 import { CanvasCommentActions } from '../CanvasCommentActions';
 import { useCanvasCommentMutations } from '../useCanvasCommentMutations';
+import { showCanvasCommentMentionAccessToast } from '../canvasCommentMentionToast';
 import { CanvasCommentComposer } from '../CanvasCommentsPanel/CanvasCommentsPanel';
 import type { CanvasCommentAnchor } from '../CanvasCommentsPanel/CanvasCommentsPanel';
 import { OverlayZIndexContext } from '../../../contexts/OverlayZIndexContext';
@@ -62,6 +70,7 @@ interface CanvasInlineCommentThreadProps {
   onClose: () => void;
   onBeforeCreateThread?: ((threadId: string, anchor: CanvasCommentAnchor) => boolean) | undefined;
   onCreateThreadCreated?: (() => void) | undefined;
+  onShareCanvas?: ((canvasId: string) => void) | undefined;
   onCreateThreadFailed?: ((anchor: CanvasCommentAnchor) => void) | undefined;
 }
 
@@ -189,6 +198,7 @@ export function CanvasInlineCommentThread({
   onClose,
   onBeforeCreateThread,
   onCreateThreadCreated,
+  onShareCanvas,
   onCreateThreadFailed,
 }: CanvasInlineCommentThreadProps): React.JSX.Element | null {
   const zero = useZero();
@@ -203,6 +213,8 @@ export function CanvasInlineCommentThread({
   const [hasEntered, setHasEntered] = useState(false);
   const [createdThread, setCreatedThread] = useState<CanvasCommentHighlightThread | null>(null);
   const [mentionQuery, setMentionQuery] = useState('');
+  const channelPicker = useCanvasCommentChannelPicker();
+  const channelNames = useCanvasCommentChannelNames();
   const [editingCommentId, setEditingCommentId] = useState<string | null>(null);
   const [commentToDelete, setCommentToDelete] = useState<CanvasComment | null>(null);
   const {
@@ -213,6 +225,11 @@ export function CanvasInlineCommentThread({
   const fallbackGroups = useUserGroupSearch(mentionQuery, 10);
   const currentThread = createdThread ?? thread;
   const currentThreadId = currentThread?.id;
+  const threadAnchorText = useOpenedAnchorText(
+    canvasId,
+    currentThreadId,
+    currentThread?.anchorText,
+  );
   const [comments = []] = useCachedQuery(
     queries.canvasThreadComments({ threadId: currentThreadId || '' }),
     {
@@ -338,7 +355,7 @@ export function CanvasInlineCommentThread({
 
     uniqueMentionedUserIds.forEach(mentionId => {
       apiInstance
-        .post(`/canvas/${canvasId}/mentions`, {
+        .post<{ skippedReason?: string }>(`/canvas/${canvasId}/mentions`, {
           mentionType: 'user',
           mentionId,
           blockId,
@@ -346,6 +363,14 @@ export function CanvasInlineCommentThread({
           canvasTitle,
           mentionContext: 'comment',
           slackUrl,
+        })
+        .then(({ data }) => {
+          if (data.skippedReason !== 'no_canvas_access') return;
+          const mentionedUser = allUsers.find(candidate => candidate.id === mentionId);
+          showCanvasCommentMentionAccessToast(
+            mentionedUser ? getUserDisplayName(mentionedUser) : undefined,
+            onShareCanvas ? (): void => onShareCanvas(canvasId) : undefined,
+          );
         })
         .catch(error => {
           logger.error(Event.API_CALL_FAILED, {
@@ -365,19 +390,22 @@ export function CanvasInlineCommentThread({
       return;
     }
 
-    const mutationResult = zero.mutate(
-      mutators.canvasComment.createThread({
-        threadId: nextThreadId,
-        commentId: uuidv4(),
-        canvasId,
-        blockId: activeAnchor.blockId,
-        anchorText: activeAnchor.anchorText,
-        body,
-        mentionedUserIds,
-        timestamp: Date.now(),
-      }),
-    );
-    void mutationResult.server
+    void anchorTextToStore(canvasId, nextThreadId, activeAnchor.anchorText)
+      .then(
+        anchorText =>
+          zero.mutate(
+            mutators.canvasComment.createThread({
+              threadId: nextThreadId,
+              commentId: uuidv4(),
+              canvasId,
+              blockId: activeAnchor.blockId,
+              anchorText,
+              body,
+              mentionedUserIds,
+              timestamp: Date.now(),
+            }),
+          ).server,
+      )
       .then(result => {
         if (result.type !== 'error') {
           setCreatedThread({
@@ -460,13 +488,13 @@ export function CanvasInlineCommentThread({
   };
 
   const placement = getCardPlacement(anchorLiveRect, cardHeight);
-  const anchorQuote = currentThread?.anchorText ?? activeAnchor?.anchorText;
+  const anchorQuote = threadAnchorText ?? activeAnchor?.anchorText;
   const isDraft = !currentThread;
 
   const renderAnchorQuote = (): React.JSX.Element => (
     <div className='ml-[33px] mt-1.5 flex min-w-0'>
       <span className='w-[3px] shrink-0 rounded-sm bg-[#e5a93d]' aria-hidden='true' />
-      <span className='min-w-0 flex-1 whitespace-pre-wrap break-words pl-[9px] text-[12.5px] leading-[1.5] text-muted-foreground'>
+      <span className='min-w-0 flex-1 whitespace-pre-wrap wrap-break-word pl-[9px] text-[12.5px] leading-normal text-muted-foreground'>
         {anchorQuote}
       </span>
     </div>
@@ -573,7 +601,7 @@ export function CanvasInlineCommentThread({
                 {isInitialComment && anchorQuote && renderAnchorQuote()}
                 {isEditing ? (
                   <div className='ml-[33px] mt-2'>
-                    <OverlayZIndexContext.Provider value='z-[100]'>
+                    <OverlayZIndexContext.Provider value='z-100'>
                       <CanvasCommentComposer
                         id={`canvas-inline-comment-edit-${comment.id}`}
                         channelId={channelId}
@@ -603,16 +631,19 @@ export function CanvasInlineCommentThread({
                 ) : (
                   <p
                     className={cn(
-                      'ml-[33px] mt-[3px] whitespace-pre-wrap break-words text-[13.5px] leading-[1.55] text-foreground [text-wrap:pretty]',
+                      'ml-[33px] mt-[3px] whitespace-pre-wrap wrap-break-word text-[13.5px] leading-[1.55] text-foreground text-pretty',
                       isDeleted && 'italic text-muted-foreground',
                     )}
                   >
                     {isDeleted
                       ? 'Comment deleted'
-                      : renderCommentBody(
-                          comment.body,
-                          parseMentionedUserIds(comment.mentionedUserIds),
-                          allUsers,
+                      : renderCanvasCommentChannelReferences(
+                          renderCommentBody(
+                            comment.body,
+                            parseMentionedUserIds(comment.mentionedUserIds),
+                            allUsers,
+                          ),
+                          channelNames,
                         )}
                   </p>
                 )}
@@ -663,11 +694,13 @@ export function CanvasInlineCommentThread({
             showActiveStatus={false}
             className={isDraft ? 'size-[26px]' : 'size-[22px]'}
           />
-          <OverlayZIndexContext.Provider value='z-[100]'>
+          <OverlayZIndexContext.Provider value='z-100'>
             <InputBox
+              {...channelPicker}
               id={`canvas-inline-comment-${currentThreadId ?? activeAnchor?.blockId ?? canvasId}`}
               {...(channelId && { channelId })}
               onSendMessage={handleReply}
+              enterHintInFlow
               mentionItems={mentionItems}
               onMentionSearch={query => {
                 setMentionQuery(query);
@@ -681,7 +714,7 @@ export function CanvasInlineCommentThread({
               }
               {...(isDraft && { autoFocus: 'end' as const })}
               className={cn(
-                'canvas-inline-comment-composer min-h-[32px] flex-1 rounded-lg border-0 bg-transparent shadow-none',
+                'canvas-inline-comment-composer min-h-[32px] min-w-0 flex-1 rounded-lg border-0 bg-transparent shadow-none',
               )}
               features={{
                 richText: false,

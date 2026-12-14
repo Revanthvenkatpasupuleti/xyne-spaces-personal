@@ -16,7 +16,6 @@ import {
   Circle,
   BookOpen,
   CalendarClock,
-  ArrowRightLeft,
   FileText,
   ShieldUser,
   AppWindow,
@@ -1524,7 +1523,6 @@ function genericScenes(visualKey: string): SceneConfig[] {
     forms: 'tickets',
     support: 'tickets',
     workflows: 'tickets',
-    jira: 'tickets',
     agents: 'ai',
     'knowledge-base': 'ai',
     'ai-onboarding': 'ai',
@@ -1608,15 +1606,6 @@ function genericScenes(visualKey: string): SceneConfig[] {
         'SRT-042 · Cannot log in · 2h left ⚠',
         'SRT-041 · Export CSV broken · 5h',
         'SRT-040 · Notification delay',
-      ],
-    },
-    jira: {
-      title: 'Jira Migration',
-      icon: <ArrowRightLeft size={10} />,
-      lines: [
-        'Project: PROJ · Platform Eng',
-        '340 / 500 tickets imported (68%)',
-        'Errors: 2 · Fields mapped: 12/14',
       ],
     },
     agents: {
@@ -1792,7 +1781,7 @@ export const FeatureDemo = ({ visualKey, currentStep, title }: FeatureDemoProps)
   const { el, cx, cy } = scenes[idx]!;
 
   return (
-    <div className='rounded-xl border border-border bg-background overflow-hidden shadow-sm'>
+    <div className='rounded-xl border border-border bg-background overflow-hidden shadow-xs'>
       {/* Browser chrome */}
       <div className='h-7 bg-muted/60 border-b border-border flex items-center px-2.5 gap-1.5 shrink-0'>
         <span className='h-2 w-2 rounded-full bg-destructive/60' />

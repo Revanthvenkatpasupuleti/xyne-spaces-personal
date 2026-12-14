@@ -1,19 +1,12 @@
-import { ReactNode, useMemo } from 'react';
+import { ReactNode, useEffect, useMemo } from 'react';
 import {
   EncryptionBootstrapProvider as SharedProvider,
   useEncryptionBootstrapInit,
   EncryptionBootstrapContextValue,
 } from '@xyne/shared/hooks';
-import { memoryTransitKeyStore } from '@xyne/shared';
-import type { TransitKeyStore } from '@xyne/shared';
 import { useAuth } from './AuthProvider';
-import { getOrCreateTransitKeyPair } from '../services/transitKeyStore';
-
-/** The persisted browser pair, else one for this page load. */
-const transitKeyStore: TransitKeyStore = {
-  getOrCreate: async () =>
-    (await getOrCreateTransitKeyPair()) ?? memoryTransitKeyStore.getOrCreate(),
-};
+import { logger } from '../utils/logger';
+import { onTransitKeysDestroyedElsewhere, transitKeyStore } from '../services/transitKeyStore';
 
 interface EncryptionBootstrapProviderProps {
   children: ReactNode;
@@ -27,7 +20,12 @@ export function EncryptionBootstrapProvider({
   const workspaceId = user?.workspaceId ?? null;
   const scope = useMemo(() => ({ userId, workspaceId }), [userId, workspaceId]);
 
-  const state = useEncryptionBootstrapInit(scope, { keyStore: transitKeyStore });
+  const state = useEncryptionBootstrapInit(scope, { keyStore: transitKeyStore, logger });
+
+  // Another tab or window logged out or signed in: the session this page set up for has ended
+  // and its keyring's pair is deleted. Loading again checks the session and sets up for the
+  // workspace it is in now.
+  useEffect(() => onTransitKeysDestroyedElsewhere(() => window.location.reload()), []);
 
   const value: EncryptionBootstrapContextValue = useMemo(
     () => ({
@@ -35,7 +33,9 @@ export function EncryptionBootstrapProvider({
       keyring: state.keyring,
       isReady: state.isReady,
       error: state.error,
+      fromSavedSetup: state.fromSavedSetup,
       reset: state.reset,
+      revalidate: state.revalidate,
     }),
     [state],
   );

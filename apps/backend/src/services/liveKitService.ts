@@ -6,10 +6,10 @@ import {
   TwirpError,
   type ParticipantInfo,
 } from 'livekit-server-sdk';
-import { ParticipantInfo_Kind } from '@livekit/protocol';
+import { isHumanParticipant, isTranscriptionAgentParticipant, isVoiceAgentIdentity } from './livekitParticipants';
 import { config } from '@/config/env';
 import { logger } from '@/utils/logger';
-import { redisService } from '@/services/redisService';
+import { redisService, type AgentDispatchRole } from '@/services/redisService';
 import { repositories } from '@/database/repositories';
 import { superpositionClient } from '@/services/superpositionClient';
 import { CallStatus, DEFAULT_HOST_CONTROLS, normalizeHostControls, type HostControls } from '@xyne/shared';
@@ -92,13 +92,12 @@ function nextRedispatchDelayMs(retryIndex: number): number {
 type RedispatchOutcome = 'dispatched' | 'dispatch_failed' | 'cooldown_active' | 'agent_present' | 'room_inactive' | 'no_humans' | 'error';
 const TERMINAL_REDISPATCH_OUTCOMES = new Set<RedispatchOutcome>(['agent_present', 'room_inactive', 'no_humans']);
 
-export function isAgentParticipant(participant: ParticipantInfo): boolean {
-  return participant.kind === ParticipantInfo_Kind.AGENT || participant.identity.startsWith('agent-');
-}
-
-export function isHumanParticipant(participant: ParticipantInfo): boolean {
-  return !isAgentParticipant(participant) && participant.kind !== ParticipantInfo_Kind.EGRESS;
-}
+export {
+  isAgentParticipant,
+  isHumanParticipant,
+  isTranscriptionAgentParticipant,
+  isVoiceAgentIdentity,
+} from './livekitParticipants';
 
 export interface LiveKitRoomOptions {
   name: string;
@@ -253,22 +252,27 @@ export class LiveKitService {
   async resolveAgentNameForUser(userId: string, context: { roomName?: string } = {}): Promise<string | null> {
     const tag = context.roomName ? `[${context.roomName}] ` : '';
     let role: string;
-    try {
-      role = await superpositionClient.getStringValue(
-        TRANSCRIPTION_AGENT_ROLE_FLAG,
-        NO_EXPLICIT_DISPATCH,
-        { userId },
-      );
-    } catch (error) {
-      // CAC/user-matching failure: treat exactly like an unlisted user rather than
-      // falling back to DEFAULT_TRANSCRIPTION_AGENT_ROLE — a Superposition outage must
-      // not suddenly hand every production user a second explicit-dispatch agent.
-      // Automatic dispatch is still there regardless, so this fails safe either way.
-      logger.error(`${tag}transcription_agent_role_resolution_failed | userId=${userId}, error=${error}, falling_back_to=no_explicit_dispatch`);
-      return null;
+    if (config.transcriptionAgentName) {
+      role = DEFAULT_TRANSCRIPTION_AGENT_ROLE;
+    } else {
+      try {
+        role = await superpositionClient.getStringValue(
+          TRANSCRIPTION_AGENT_ROLE_FLAG,
+          NO_EXPLICIT_DISPATCH,
+          { userId },
+        );
+      } catch (error) {
+        // CAC/user-matching failure: treat exactly like an unlisted user rather than
+        // falling back to DEFAULT_TRANSCRIPTION_AGENT_ROLE — a Superposition outage must
+        // not suddenly hand every production user a second explicit-dispatch agent.
+        // Automatic dispatch is still there regardless, so this fails safe either way.
+        logger.error(`${tag}transcription_agent_role_resolution_failed | userId=${userId}, error=${error}, falling_back_to=no_explicit_dispatch`);
+        return null;
+      }
     }
 
-    logger.info(`${tag}transcription_agent_role_resolved | userId=${userId}, role=${role}`);
+    const roleSource = config.transcriptionAgentName ? 'env' : 'superposition';
+    logger.info(`${tag}transcription_agent_role_resolved | userId=${userId}, role=${role}, source=${roleSource}`);
 
     if (role === NO_EXPLICIT_DISPATCH) {
       logger.info(`${tag}transcription_agent_dispatch_not_applicable | userId=${userId}, reason=role_is_none`);
@@ -282,8 +286,18 @@ export class LiveKitService {
    * no cache, since a stale read here just means an extra ~3s health-check timeout on an
    * already-rolled-back name, not a correctness issue. `getObjectValue` already fails
    * closed to `{}` internally on any CAC error, so no separate try/catch is needed here.
+   * A deployment without Superposition sets TRANSCRIPTION_AGENT_NAME instead: one agent, as
+   * the 'default' role, health-checked at the agent's own PYTHON_AGENT_URL.
    */
   private async getConfiguredAgentRoles(): Promise<Record<string, ConfiguredTranscriptionAgent>> {
+    if (config.transcriptionAgentName) {
+      return {
+        [DEFAULT_TRANSCRIPTION_AGENT_ROLE]: {
+          agentName: config.transcriptionAgentName,
+          url: `${config.pythonAgentUrl.replace(/\/+$/, '')}/health`,
+        },
+      };
+    }
     const value = await superpositionClient.getObjectValue(TRANSCRIPTION_AGENT_ROLES_CONFIG_KEY, {});
     return (value ?? {}) as unknown as Record<string, ConfiguredTranscriptionAgent>;
   }
@@ -380,16 +394,43 @@ export class LiveKitService {
     }
   }
 
-  private async recordDispatch(roomName: string, dispatchId: string): Promise<boolean> {
+  private async recordDispatch(roomName: string, dispatchId: string, role: AgentDispatchRole = 'transcription'): Promise<boolean> {
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
-        await redisService.recordAgentDispatch(dispatchId, roomName, AGENT_DISPATCH_RECORD_TTL_SECONDS);
+        await redisService.recordAgentDispatch(dispatchId, roomName, AGENT_DISPATCH_RECORD_TTL_SECONDS, role);
         return true;
       } catch (error) {
         logger.error(`[${roomName}] agent_dispatch_record_failed | dispatch_id=${dispatchId}, attempt=${attempt}, error=${error}`);
       }
     }
     return false;
+  }
+
+  /**
+   * Xyne Colleague, the voice agent (python-agent colleague_main.py), into a call: LiveKit hands
+   * the job to a free colleague worker, which fetches the call key through /session for this
+   * dispatch (role voice-agent). Best effort and quick; off when XYNE_COLLEAGUE_AGENT_NAME is unset.
+   * `ifAbsent`: only when no colleague is in the room (after one left, e.g. its worker died).
+   */
+  async dispatchColleagueForCall(roomName: string, { ifAbsent = false } = {}): Promise<void> {
+    const agentName = config.xyneColleague.agentName;
+    if (!agentName) return;
+    try {
+      if (ifAbsent) {
+        const participants = await this.listParticipants(roomName);
+        if (!participants.some(isHumanParticipant) || participants.some((p) => isVoiceAgentIdentity(p.identity))) return;
+        // One redispatch per room at a time, across backend pods.
+        if (!(await redisService.getClient().set(`colleague-redispatch:${roomName}`, '1', 'EX', 30, 'NX'))) return;
+      }
+      const dispatch = await this.agentDispatch.createDispatch(roomName, agentName);
+      if (!(await this.recordDispatch(roomName, dispatch.id, 'voice-agent'))) {
+        await this.agentDispatch.deleteDispatch(dispatch.id, roomName).catch(() => undefined);
+        return;
+      }
+      logger.info(`[${roomName}] colleague_dispatched | dispatch_id=${dispatch.id}, agent=${agentName}, redispatch=${ifAbsent}`);
+    } catch (error) {
+      logger.warn(`[${roomName}] colleague_dispatch_failed | agent=${agentName}, error=${error}`);
+    }
   }
 
   /**
@@ -603,7 +644,7 @@ export class LiveKitService {
       const roomDispatches = await this.roomAgentDispatches(roomName, agentName);
       const agentStillPresent = roomDispatches
         ? remaining.some((p) => roomDispatches.identities.has(p.identity))
-        : remaining.some(isAgentParticipant);
+        : remaining.some(isTranscriptionAgentParticipant);
 
       if (agentStillPresent) {
         logger.info(`[${roomName}] agent_redispatch_stopped | reason=agent_already_present, trigger=${reason}`);

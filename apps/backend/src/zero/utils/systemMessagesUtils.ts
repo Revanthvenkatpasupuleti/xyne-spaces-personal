@@ -1,10 +1,10 @@
-import { Channel, MessageType, Schema } from '@xyne/shared';
-import { Transaction } from '@rocicorp/zero';
+import { Channel, MessageType } from '@xyne/shared';
 import { AuthData, ParticipantOperationType } from '@/zero/mutators';
 import { v4 as uuidv4 } from 'uuid';
 import { zql } from '../queries';
 import { repositories } from '@/database/repositories';
-import { Call, Prisma } from '@prisma/client';
+import type { UnreadableTransaction } from '../unreadableTransaction';
+import type { DbCall, DbTx } from '@/database/db';
 
 type ParticipantMetadata = {
   operationType: ParticipantOperationType;
@@ -44,14 +44,14 @@ export function formatSystemGenerateMessage(
 }
 
 export async function sendAddAndRemoveParticipantsSystemMessage(
-  tx: Transaction<Schema>,
+  tx: UnreadableTransaction,
   {
     channel,
     newParticipants,
     authData,
     operationType,
   }: {
-    channel: Channel;
+    channel: Pick<Channel, 'id' | 'workspaceId'>;
     newParticipants: Array<{ userId: string; userName: string }>;
     authData: AuthData;
     operationType: ParticipantOperationType;
@@ -217,7 +217,7 @@ function formatFinalCallMessage(
  * The message ID is stored in call.metadata for later updates.
  */
 export async function sendCallSystemMessage(
-  tx: Transaction<Schema>,
+  tx: UnreadableTransaction,
   {
     callExternalId,
     channelId,
@@ -288,7 +288,7 @@ export async function sendCallSystemMessage(
  * Calculates duration and formats the final message based on participants.
  */
 export async function updateCallSystemMessageOnEnd(
-  tx: Transaction<Schema>,
+  tx: UnreadableTransaction,
   {
     messageId,
     participants,
@@ -320,6 +320,8 @@ export async function updateCallSystemMessageOnEnd(
       isCallMessage: true,
       callId,
       durationMs,
+      // Kept for the call bubble's header once the AI title replaces `content` (processCallWithSummaryTx).
+      callEndedText: finalContent,
       ...(isHeadlessRecording && { isHeadlessRecording: true }),
     },
   });
@@ -349,7 +351,7 @@ export async function updateCallSystemMessageInDatabase(
     callId: string;
     currentUserId: string;
     isHeadlessRecording?: boolean;
-    tx: Prisma.TransactionClient;
+    tx: DbTx;
   }
 ): Promise<void> {
   const durationMs = endedAt - startedAt;
@@ -365,6 +367,8 @@ export async function updateCallSystemMessageInDatabase(
         callId,
         operation: 'call_ended',
         durationMs,
+        // Kept for the call bubble's header once the AI title replaces `content` (processCallWithSummaryTx).
+        callEndedText: finalContent,
         ...(isHeadlessRecording && { isHeadlessRecording: true }),
       },
     },
@@ -383,10 +387,10 @@ export async function updateCallSystemMessageIfNeeded(
     endedAt,
     tx,
   }: {
-    call: Call; // Call record with metadata, startedAt, createdByUserId
+    call: DbCall; // Call record with metadata, startedAt, createdByUserId
     callId: string;
     endedAt: Date;
-    tx: Prisma.TransactionClient;
+    tx: DbTx;
   }
 ): Promise<boolean> {
   const callMetadata = call.metadata as any;

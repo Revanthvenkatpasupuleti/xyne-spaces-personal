@@ -1,7 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-// Disabled (LLM)
-// import { Pencil, CircleHelp, Sparkles, Loader2 } from 'lucide-react';
-import { CircleHelp, Sparkles, Loader2 } from 'lucide-react';
+import { Pencil, CircleHelp, Sparkles, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Switch } from '../../../ui/Switch';
 import Tooltip from '../../../ui/Tooltip';
@@ -51,21 +49,17 @@ export const AIFeaturesTab: React.FC<AIFeaturesTabProps> = ({ channelId, form, s
     setDeskReportAgentSlug,
     deskReportRangeDays,
     setDeskReportRangeDays,
-    // Disabled (LLM)
-    // classificationEnabledDraft,
+    classificationEnabledDraft,
     classificationEnabledSaved,
-    // Disabled (LLM)
-    // setClassificationEnabled,
-    // priorityEnabledDraft,
+    setClassificationEnabled,
+    priorityEnabledDraft,
     priorityEnabledSaved,
-    // Disabled (LLM)
-    // setPriorityEnabled,
+    setPriorityEnabled,
     clawAgents,
     aiFeatureConfig,
     setAiFeatureConfig,
-    // Disabled (LLM)
-    // openClassificationConfig,
-    // openPriorityConfig,
+    openClassificationConfig,
+    openPriorityConfig,
     // classification config (controlled)
     classificationPromptDraft,
     setClassificationPromptDraft,
@@ -346,8 +340,6 @@ export const AIFeaturesTab: React.FC<AIFeaturesTabProps> = ({ channelId, form, s
         title='Attribution'
         description='Automatically prioritize, classify, and tag incoming tickets with AI.'
       >
-        {/* Disabled (LLM) */}
-        {/*
         <div className='flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between sm:gap-6'>
           <div className='min-w-0 flex-1'>
             <div className='flex items-center gap-[16px]'>
@@ -367,7 +359,7 @@ export const AIFeaturesTab: React.FC<AIFeaturesTabProps> = ({ channelId, form, s
             <button
               type='button'
               disabled={!canManage}
-              className='inline-flex items-center gap-1.5 rounded-[10px] border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground shadow-sm hover:bg-muted/40 focus:outline-none focus-visible:ring-1 focus-visible:ring-desk-accent active:border-border disabled:pointer-events-none disabled:opacity-50'
+              className='inline-flex items-center gap-1.5 rounded-[10px] border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground shadow-xs hover:bg-muted/40 focus:outline-hidden focus-visible:ring-1 focus-visible:ring-desk-accent active:border-border disabled:pointer-events-none disabled:opacity-50'
               onClick={e => {
                 e.currentTarget.blur();
                 openPriorityConfig();
@@ -400,7 +392,7 @@ export const AIFeaturesTab: React.FC<AIFeaturesTabProps> = ({ channelId, form, s
             <button
               type='button'
               disabled={!canManage}
-              className='inline-flex items-center gap-1.5 rounded-[10px] border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground shadow-sm hover:bg-muted/40 focus:outline-none focus-visible:ring-1 focus-visible:ring-desk-accent active:border-border disabled:pointer-events-none disabled:opacity-50'
+              className='inline-flex items-center gap-1.5 rounded-[10px] border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground shadow-xs hover:bg-muted/40 focus:outline-hidden focus-visible:ring-1 focus-visible:ring-desk-accent active:border-border disabled:pointer-events-none disabled:opacity-50'
               onClick={e => {
                 e.currentTarget.blur();
                 openClassificationConfig();
@@ -413,7 +405,6 @@ export const AIFeaturesTab: React.FC<AIFeaturesTabProps> = ({ channelId, form, s
             </button>
           </span>
         </div>
-        */}
 
         <TagGenerationConfig
           canManage={canManage}
@@ -713,7 +704,7 @@ const AiSyncSection: React.FC<AiSyncSectionProps> = ({
           <button
             type='button'
             data-ph-capture-attribute-track-id='run_ai_sync'
-            className='inline-flex h-auto items-center justify-center gap-2 rounded-[10px] border border-border bg-background px-4 py-2 text-sm font-medium text-foreground shadow-sm hover:bg-muted/40 focus:outline-none focus-visible:ring-1 focus-visible:ring-desk-accent disabled:cursor-not-allowed disabled:opacity-50'
+            className='inline-flex h-auto items-center justify-center gap-2 rounded-[10px] border border-border bg-background px-4 py-2 text-sm font-medium text-foreground shadow-xs hover:bg-muted/40 focus:outline-hidden focus-visible:ring-1 focus-visible:ring-desk-accent disabled:cursor-not-allowed disabled:opacity-50'
             onClick={() => {
               void handleRunSync();
             }}

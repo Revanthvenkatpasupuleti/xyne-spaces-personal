@@ -1,49 +1,60 @@
 import { AsyncLocalStorage } from 'async_hooks';
 import { randomUUID } from 'crypto';
+import { defineMutator } from '@rocicorp/zero';
+import type { DefaultContext, DefaultWrappedTransaction, MutatorDefinition, ReadonlyJSONValue } from '@rocicorp/zero';
+import type { z } from 'zod';
+import { deriveFactsFromPlaintext } from '@/services/encryption/facts';
 import {
-  conversationsSendClient,
-  deriveFactsFromPlaintext,
   derivedFactsSchema,
   derivedNames,
-  sourceFieldNames,
-} from '@xyne/shared';
-import type { DerivedFacts, FieldDerived, RequestContract } from '@xyne/shared';
+  UnreadableString,
+  isMutatorName,
+  mutatorContracts,
+} from '@xyne/spec';
+import type { DerivedFacts, FieldDerived, MutatorName, RequestContract } from '@xyne/spec';
 import { config } from '@/config/env';
 import { getEncryptionProvider, runWithDekPassthrough } from '@/services/encryption';
 import type { TransitCaller } from '@/services/encryption';
 import { getCryptoOperations } from '@/services/otel/cryptoMetrics';
 import { logger } from '@/utils/logger';
+import { type UnreadableTransaction, unreadableTransaction } from './unreadableTransaction';
+import { recordContractApplied, recordFactsDerived, recordFactsError, recordUnreadableWrapped } from './zeroMetrics';
 
 /**
- * The Zero-mutation counterpart of middleware/encryptedRoute.ts. Every mutation the
- * encryption service has a MUTATOR rule for is sent to it; it picks the rule by name, checks
- * the args against it (409 when they follow another manifest), runs every check,
- * turns transit ciphertext into workspace-DEK ciphertext and extracts facts; the mutator then
- * runs with DEK passthrough on and reads those facts from getMutationDerived().
+ * The Zero-mutation counterpart of middleware/encryptedRoute.ts. A mutator is
+ * `defineContractMutator('<name>', fn)`, its contract in mutatorContracts (@xyne/spec,
+ * contract/mutators.ts): the args schema, `unreadableString()` marking the sensitive
+ * args, and `sourceToDerived` naming the facts the mutator decides on instead of their text.
+ *
+ * - Client encryption on (API_CLIENT_ENCRYPTION_ENABLED, the client gets the manifest): the client
+ *   sent the args its rule does not list as transit ciphertext. The encryption service turns them
+ *   into workspace-DEK ciphertext and extracts the facts, after checking the contract against the
+ *   rule (no rule, or a disagreement, is refused) and the args against the rule. The mutator runs
+ *   under DEK passthrough, so the ciphertext is stored as it is.
+ * - Off: the args are plaintext. The same extractors run here; the Prisma extension encrypts the
+ *   plaintext at rest on write.
+ *
+ * Either way the mutator gets the `unreadableString()` args as `UnreadableString` and the facts as
+ * `facts`, so it cannot read or log the values.
  *
  * Two steps, so no encryption-service call is made while a database transaction holds a
- * connection: prepareEncryptedMutations transforms a push's rule-encrypted mutations before
- * Zero opens any transaction, and runEncryptedMutation, inside it, only looks the result up.
- *
- * A contracted mutator whose args arrived as plaintext (the client had no manifest: client
- * encryption off, or the encryption service unavailable to it) still gets its facts: the same
- * extractors run here, over the contract's source fields, projected to the picked keys, so the
- * mutator reads the same typed facts in both cases and never parses content itself. That run
- * stays outside the DEK passthrough, so the Prisma extension encrypts the plaintext at rest as
- * before. Args that carry a manifest can only be transformed by the service (they are transit
- * ciphertext), so a service outage refuses them rather than falling back.
+ * connection: prepareEncryptedMutations runs before Zero opens any transaction, and
+ * runEncryptedMutation, inside it, only looks the outcome up.
  */
 
 /** Set on prepared args (server-side only): the key of the mutation's outcome. */
 const PREPARED_ARG = '_encPrepared';
 
-/** Mutators with a request contract, by Zero mutator name. */
-const MUTATION_CONTRACTS: Record<string, RequestContract> = {
-  'conversations.send': conversationsSendClient,
-};
+/** Whether `value` holds transit ciphertext (`ENC:v<n>|tk-<version>|…`) anywhere. */
+function hasTransitCiphertext(value: unknown): boolean {
+  if (typeof value === 'string') return /^ENC:v\d+\|tk-/.test(value);
+  if (Array.isArray(value)) return value.some(hasTransitCiphertext);
+  if (value && typeof value === 'object') return Object.values(value).some(hasTransitCiphertext);
+  return false;
+}
 
-/** Who is mutating, for the encryption service: the transit caller (transitCaller) and the request's manifest lane. */
-export type MutationEncryptionContext = TransitCaller & { environment: string };
+/** Who is mutating, for the encryption service: the transit caller (transitCaller). */
+export type MutationEncryptionContext = TransitCaller;
 
 /**
  * Each prepared mutation's outcome: the facts to run with and whether its fields are now
@@ -51,61 +62,98 @@ export type MutationEncryptionContext = TransitCaller & { environment: string };
  */
 export type PreparedMutations = Map<string, { derived?: DerivedFacts; dekPassthrough?: boolean; error?: Error }>;
 
-/**
- * Facts for a contracted mutator's plaintext args, extracted here instead of by the
- * encryption service, from the same contract (`sourceToDerived`). Undefined when the mutator
- * has no contract or none of its source fields holds plaintext.
- */
-function deriveLocally(mutatorName: string, args: Record<string, unknown>): DerivedFacts | undefined {
-  const contract = MUTATION_CONTRACTS[mutatorName];
-  if (!contract) return undefined;
-  const derived = deriveFactsFromPlaintext(args, derivedNames(contract));
-  if (derived) {
-    getCryptoOperations().add(1, { operation: 'derive_mutation_local', status: 'ok' });
-  }
-  return derived;
-}
-
+/** The facts of the running mutation, set by runEncryptedMutation and handed to the mutator as `facts`. */
 const mutationDerivedContext = new AsyncLocalStorage<DerivedFacts | undefined>();
+
+/** The arg fields `derived` has facts for. */
+function fieldsWithFacts(derived: DerivedFacts | undefined): string[] {
+  return Object.entries(derived?.fields ?? {}).flatMap(([field, facts]) => (Object.keys(facts).length > 0 ? [field] : []));
+}
 
 /** Logs that a mutation got its derived facts and where they came from. */
 function logDerivedFacts(mutatorName: string, source: 'local' | 'encryption-service', derived: DerivedFacts | undefined): void {
   logger.info(`[encryptedMutation] ${mutatorName}: ${derived ? 'derived facts extracted' : 'no derived facts'} via ${source}`);
 }
 
-/** Facts the encryption service extracted from this mutation's encrypted args, if any. */
-export function getMutationDerived(): DerivedFacts | undefined {
-  return mutationDerivedContext.getStore();
-}
+type MutatorContract<N extends MutatorName> = (typeof mutatorContracts)[N];
+
+/** The facts of each source field of mutator `N`, as its `sourceToDerived` lists them; a field that carried no text has none. */
+export type MutatorFacts<N extends MutatorName> = {
+  [F in keyof MutatorContract<N>['sourceToDerived']]?: FieldDerived<MutatorContract<N>['sourceToDerived'], F>;
+};
+
+type MutatorFn<N extends MutatorName> = (options: {
+  tx: UnreadableTransaction;
+  ctx: DefaultContext;
+  /** Validated by the contract: its `unreadableString()` fields are `UnreadableString`. */
+  args: z.output<MutatorContract<N>['schema']>;
+  facts: MutatorFacts<N>;
+}) => Promise<void>;
 
 /**
- * The facts of one source field of a contracted mutator, typed by its contract entry: exactly
- * the extractors and keys listed under that field in `sourceToDerived`. Undefined when the
- * field carried no text (empty, null, not sent).
+ * The mutator `name` of mutatorContracts: Zero validates its args with the contract's schema, and
+ * the mutator gets them with its `facts`. Its reads are unreadable too: `tx.run` returns the
+ * columns in UNREADABLE_COLUMNS as `UnreadableString` (see unreadableTransaction). The body never
+ * reads an unreadable value: it decides on `facts` and on the facts `tx.read` returns.
  */
-export function getMutationFacts<C extends RequestContract, F extends Extract<keyof C['sourceToDerived'], string>>(
-  _contract: C,
-  field: F,
-): FieldDerived<C['sourceToDerived'], F> | undefined {
-  return mutationDerivedContext.getStore()?.fields[field] as FieldDerived<C['sourceToDerived'], F> | undefined;
+export function defineContractMutator<N extends MutatorName>(
+  name: N,
+  mutator: MutatorFn<N>,
+): ContractMutator<N> {
+  const contract: RequestContract = mutatorContracts[name];
+  // Zero hands the validator's output to the mutator as it is: the unreadable fields arrive as
+  // `UnreadableString`, which only Zero's types say must be JSON.
+  const validator = contract.schema as unknown as z.ZodType<ReadonlyJSONValue, ReadonlyJSONValue>;
+  // Cast back from that JSON typing to the contract's input type, which is what callers send.
+  return defineMutator(validator, ({ tx, ctx, args }) => {
+    recordContractApplied();
+    recordUnreadableWrapped({
+      side: 'args',
+      columns: contract.unreadableFields.filter(field => (args as Record<string, unknown>)[field] instanceof UnreadableString),
+    });
+    return mutator({
+      tx: unreadableTransaction(tx, ctx.workspaceId),
+      ctx,
+      args: args as never,
+      facts: (mutationDerivedContext.getStore()?.fields ?? {}) as never,
+    });
+  }) as never;
 }
 
+declare const contractMutatorName: unique symbol;
+
 /**
- * getMutationFacts for a field the mutator knows held text. Facts exist whenever the
- * encryption service transformed the field, so their absence means the mutator is not in
- * MUTATION_CONTRACTS or the service returned none: a wiring bug, not a case to parse the
- * ciphertext for.
+ * What defineContractMutator returns: Zero's mutator definition, branded with the contract it was
+ * defined from. Nothing else carries the brand, so contractMutators() below can require it.
  */
-export function requireMutationFacts<C extends RequestContract, F extends Extract<keyof C['sourceToDerived'], string>>(
-  contract: C,
-  field: F,
-): FieldDerived<C['sourceToDerived'], F> {
-  const facts = getMutationFacts(contract, field);
-  if (!facts) {
-    const name = Object.entries(MUTATION_CONTRACTS).find(([, c]) => c === contract)?.[0] ?? 'a contracted mutator';
-    throw new MutationEncryptionError('ENC_DERIVED_MISSING', `${name} ran without derived facts for "${field}"`);
-  }
-  return facts;
+export type ContractMutator<N extends MutatorName = MutatorName> = MutatorDefinition<
+  z.input<MutatorContract<N>['schema']>,
+  z.input<MutatorContract<N>['schema']>,
+  DefaultContext,
+  DefaultWrappedTransaction
+> & { readonly [contractMutatorName]: N };
+
+/**
+ * The server's mutator tree, checked: every leaf (anything with Zero's `fn`) a ContractMutator for
+ * the contract named by its dotted path (`cleanupStageApprovals`, `channel.joinChannel`); every
+ * other entry a namespace object. A plain function is neither, so it fails.
+ */
+type ContractMutatorTree<T, Path extends string = ''> = {
+  [Key in keyof T & string]: T[Key] extends { fn: unknown }
+    ? ContractMutator<`${Path}${Key}` & MutatorName>
+    : T[Key] extends (...args: never[]) => unknown
+      ? never
+      : ContractMutatorTree<T[Key], `${Path}${Key}.`>;
+};
+
+/**
+ * The server's mutators, as defineMutators gets them. Every mutator must be defined with
+ * defineContractMutator under its own contract's name, so a mutator without a contract in
+ * @xyne/spec (contract/mutators.ts), a plain function or Zero's own defineMutator, or a key that
+ * differs from its contract's name, is a compile error.
+ */
+export function contractMutators<T extends ContractMutatorTree<T>>(tree: T): T {
+  return tree;
 }
 
 /** An encryption-service verdict on the mutation (stale manifest, rule violation, drift). */
@@ -113,6 +161,8 @@ export class MutationEncryptionError extends Error {
   constructor(
     readonly code: string,
     message: string,
+    /** The encryption service's HTTP status, when the verdict came from it. */
+    readonly status?: number,
   ) {
     super(`${code}: ${message}`);
     this.name = 'MutationEncryptionError';
@@ -120,58 +170,49 @@ export class MutationEncryptionError extends Error {
 }
 
 /**
- * Transforms `args` (one mutation with a MUTATOR rule) by
- * its manifest rule. Throws when it cannot be transformed: the fields are transit ciphertext
- * from here on, so the mutation is never run (and stored) as sent.
+ * Has the encryption service transform `args` by mutator `name`'s rule. Throws when it cannot be
+ * transformed: the fields are transit ciphertext, so the mutation is never run (and stored) as sent.
  */
 async function transformMutationArgs(
-  mutatorName: string,
+  name: MutatorName,
   args: Record<string, unknown>,
   enc: MutationEncryptionContext | undefined,
   workspaceId: string,
 ): Promise<{ body: Record<string, unknown>; derived?: DerivedFacts }> {
-  if (!config.enc.apiClientEncryptionEnabled || !config.enc.enableDbEncryption) {
-    throw new MutationEncryptionError(
-      'ENC_NOT_CONFIGURED',
-      'Client-encrypted mutations need API client encryption and DB encryption enabled',
-    );
+  if (!config.enc.enableDbEncryption) {
+    throw new MutationEncryptionError('ENC_NOT_CONFIGURED', 'Client-encrypted mutations need DB encryption enabled');
   }
-  if (!enc?.authToken && !enc?.clientKey) {
-    throw new MutationEncryptionError('TRANSIT_KEY_REQUIRED', 'Client-encrypted mutation without a transit key');
+  // The encryption service finds the client's key from the access token's session; no fallback key.
+  if (!enc?.authToken) {
+    throw new MutationEncryptionError('TRANSIT_KEY_REQUIRED', 'Client-encrypted mutation without an access token');
   }
-  // The contract only feeds the drift check; a rule mutator without one is still transformed.
-  const contract = MUTATION_CONTRACTS[mutatorName];
+  const contract = mutatorContracts[name];
 
   let transformed: { body: unknown; derived?: unknown };
   try {
     transformed = await getEncryptionProvider().transformRequest({
       body: args,
-      ...(enc.authToken ? { authToken: enc.authToken } : {}),
-      ...(enc.clientKey ? { clientKey: enc.clientKey } : {}),
-      mutator: mutatorName,
-      environment: enc.environment,
-      ...(contract
-        ? {
-            contractFields: Object.keys(contract.schema.shape),
-            contractEncrypted: sourceFieldNames(contract),
-            contractDerived: derivedNames(contract),
-          }
-        : {}),
+      authToken: enc.authToken,
+      mutator: name,
+      contractFields: Object.keys(contract.schema.shape),
+      contractEncrypted: [...contract.unreadableFields],
+      contractDerived: derivedNames(contract),
       entityId: workspaceId,
       entityType: 'WORKSPACE',
     });
   } catch (error) {
-    const verdict = (error as { body?: { code?: unknown; message?: unknown } }).body;
+    const verdict = (error as { body?: { code?: unknown; message?: unknown; problem?: unknown } }).body;
     getCryptoOperations().add(1, {
       operation: 'transform_mutation',
       status: 'error',
       reason: typeof verdict?.code === 'string' ? verdict.code : 'transform_failed',
     });
     if (typeof verdict?.code === 'string') {
-      throw new MutationEncryptionError(verdict.code, String(verdict.message ?? verdict.code));
+      // A drift verdict names what disagrees in `problem`.
+      throw new MutationEncryptionError(verdict.code, String(verdict.problem ?? verdict.message ?? verdict.code));
     }
     logger.error('[encryptedMutation] failed to transform mutation args', {
-      mutator: mutatorName,
+      mutator: name,
       error: error instanceof Error ? error.message : String(error),
     });
     throw new Error('Failed to transform encrypted mutation');
@@ -182,7 +223,7 @@ async function transformMutationArgs(
     const parsed = derivedFactsSchema.safeParse(transformed.derived);
     if (!parsed.success) {
       logger.error('[encryptedMutation] encryption service returned invalid derived facts', {
-        mutator: mutatorName,
+        mutator: name,
         issues: parsed.error.issues,
       });
       throw new MutationEncryptionError('ENC_DERIVED_INVALID', 'Derived content facts are invalid');
@@ -193,10 +234,10 @@ async function transformMutationArgs(
 }
 
 /**
- * Transforms every rule-encrypted mutation of a push body (`{ mutations: [{ name, args }] }`,
- * args as one object or a one-element array) in place, concurrently, before any transaction
- * opens. Each one's args are replaced by the transformed args (or, when it is refused, the
- * args without the manifest) tagged with PREPARED_ARG; the outcome goes into the result.
+ * Prepares every mutation of a push body (`{ mutations: [{ name, args }] }`, args as one object
+ * or a one-element array) in place, concurrently, before any transaction opens: a mutatorContracts
+ * mutation goes to the encryption service when client encryption is on, and otherwise gets its
+ * facts here. Prepared args are tagged with PREPARED_ARG; the outcome goes into the result.
  */
 export async function prepareEncryptedMutations(
   body: unknown,
@@ -206,7 +247,6 @@ export async function prepareEncryptedMutations(
   const prepared: PreparedMutations = new Map();
   const mutations = (body as { mutations?: unknown } | null)?.mutations;
   if (!Array.isArray(mutations)) return prepared;
-  const ruled = new Set(await getEncryptionProvider().getClientEncryptedMutators());
 
   await Promise.all(
     mutations.map(async (mutation) => {
@@ -218,39 +258,58 @@ export async function prepareEncryptedMutations(
         if (wrapped) (m!.args as unknown[])[0] = next;
         else m!.args = next;
       };
-      if (!ruled.has(String(m?.name))) {
-        // PREPARED_ARG is set here only; one the client sent is dropped.
-        const { [PREPARED_ARG]: _forged, ...plain } = args as Record<string, unknown>;
-        // Plaintext args of a contracted mutator: extract the facts here, no passthrough.
-        const derived = deriveLocally(String(m!.name), plain);
-        if (derived) {
-          logDerivedFacts(String(m!.name), 'local', derived);
-          const key = randomUUID();
-          prepared.set(key, { derived, dekPassthrough: false });
+      const name = String(m!.name);
+      // PREPARED_ARG is set here only; one the client sent is dropped.
+      const plain = { ...(args as Record<string, unknown>) };
+      delete plain[PREPARED_ARG];
+      const key = randomUUID();
+
+      if (isMutatorName(name) && config.enc.apiClientEncryptionEnabled) {
+        try {
+          const { body: transformed, derived } = await transformMutationArgs(name, plain, enc, workspaceId);
+          logDerivedFacts(name, 'encryption-service', derived);
+          recordFactsDerived({ mutator: name, side: 'args', source: 'enc-rust', columns: fieldsWithFacts(derived) });
+          prepared.set(key, { derived, dekPassthrough: true });
+          set({ ...transformed, [PREPARED_ARG]: key });
+        } catch (error) {
+          recordFactsError({ mutator: name, side: 'args', source: 'enc-rust' });
+          prepared.set(key, { error: error instanceof Error ? error : new Error(String(error)) });
           set({ ...plain, [PREPARED_ARG]: key });
-        } else if (PREPARED_ARG in args) {
-          set(plain);
         }
         return;
       }
 
-      const key = randomUUID();
-      let next: Record<string, unknown>;
-      try {
-        const { body: transformed, derived } = await transformMutationArgs(
-          String(m!.name),
-          args as Record<string, unknown>,
-          enc,
-          workspaceId,
-        );
-        logDerivedFacts(String(m!.name), 'encryption-service', derived);
-        prepared.set(key, { derived, dekPassthrough: true });
-        next = { ...transformed, [PREPARED_ARG]: key };
-      } catch (error) {
-        prepared.set(key, { error: error instanceof Error ? error : new Error(String(error)) });
-        next = { ...(args as Record<string, unknown>), [PREPARED_ARG]: key };
+      // Plaintext args. Transit ciphertext here comes from a client still encrypting by a manifest
+      // (an old tab); it is refused, never decrypted or stored.
+      if (hasTransitCiphertext(plain)) {
+        getCryptoOperations().add(1, { operation: 'mutation_args', status: 'error', reason: 'transit_without_rule' });
+        logger.warn('[encryptedMutation] transit ciphertext in a mutation sent as plaintext', { mutator: name });
+        prepared.set(key, {
+          error: new MutationEncryptionError('TRANSIT_WITHOUT_RULE', `${name} args must be sent as plaintext; reload the page`),
+        });
+        set({ ...plain, [PREPARED_ARG]: key });
+        return;
       }
-      set(next);
+      if (!isMutatorName(name)) {
+        set(plain);
+        return;
+      }
+      let derived: DerivedFacts | undefined;
+      try {
+        derived = deriveFactsFromPlaintext(plain, derivedNames(mutatorContracts[name]));
+      } catch (error) {
+        recordFactsError({ mutator: name, side: 'args', source: 'local' });
+        throw error;
+      }
+      recordFactsDerived({ mutator: name, side: 'args', source: 'local', columns: fieldsWithFacts(derived) });
+      if (derived) {
+        getCryptoOperations().add(1, { operation: 'derive_mutation_local', status: 'ok' });
+        logDerivedFacts(name, 'local', derived);
+        prepared.set(key, { derived, dekPassthrough: false });
+        set({ ...plain, [PREPARED_ARG]: key });
+      } else {
+        set(plain);
+      }
     }),
   );
   return prepared;
@@ -258,9 +317,8 @@ export async function prepareEncryptedMutations(
 
 /**
  * Inside the mutation's transaction: runs `run` with the args prepareEncryptedMutations
- * transformed and their derived facts (DEK passthrough on), or with plaintext args and the
- * facts extracted locally (passthrough off), or throws its refusal. Args of a mutator without
- * a contract run as sent.
+ * transformed and their facts (DEK passthrough on), or with plaintext args and the facts derived
+ * here (passthrough off), or throws its refusal. Args it did not tag run as sent.
  */
 export async function runEncryptedMutation<T>(
   args: unknown,

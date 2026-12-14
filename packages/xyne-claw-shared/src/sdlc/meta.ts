@@ -4,7 +4,7 @@ export const SDLC_META_KEYS = {
   repositoryId: "sdlcRepositoryId",
   repositoryName: "sdlcRepositoryName",
   repositoryUrl: "sdlcRepositoryUrl",
-  // The Actor, from backend context only: sdlc-repository-access sends these for the access check.
+  // The Actor, from backend context only.
   workspaceId: "sdlcWorkspaceId",
   actorUserId: "sdlcActorUserId",
 } as const;
@@ -42,8 +42,4 @@ export function packSdlcRunMeta(sdlcContext: unknown): Record<string, string> {
   }
 
   return meta;
-}
-
-export function hasSdlcRepositoryMeta(meta: Record<string, string | undefined>): boolean {
-  return Boolean(meta[SDLC_META_KEYS.repositoryId]);
 }

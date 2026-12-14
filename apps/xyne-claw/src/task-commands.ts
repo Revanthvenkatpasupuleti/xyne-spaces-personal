@@ -371,23 +371,48 @@ export const TASK_COMMANDS: TaskCommand[] = [
   }
 }
 
-/** The command a task invokes, or null. Matches `/name` at the very start,
- *  followed by whitespace or end-of-string (so "/explainers" never matches). */
-export function parseTaskCommand(task: string): TaskCommand | null {
-  const trimmed = task.trimStart().toLowerCase();
-  return (
-    TASK_COMMANDS.find(
-      (c) => trimmed === c.command || trimmed.startsWith(`${c.command} `) || trimmed.startsWith(`${c.command}\n`),
-    ) ?? null
-  );
+/**
+ * The command named `name`, or null. The runtime never sees the task: claw-auth reads its
+ * leading `/name` (followed by whitespace or the end, lowercased) before sealing it
+ * (taskCommandName in its data-plane.ts), so "/explainers" never matches "/explainer".
+ */
+export function taskCommandNamed(name: string | undefined): TaskCommand | null {
+  return name ? (TASK_COMMANDS.find((c) => c.command === name) ?? null) : null;
 }
 
 /** Slash-command contracts execute immediately even when the agent normally
  * starts in plan mode. The command itself is the approval gate, and a plan-mode
  * first turn would strip the command before the execution continuation. */
 export function resolveTaskCommandMode(
-  task: string,
+  command: string | undefined,
   requestedMode: "plan" | "auto" | "daily_brief" | undefined,
 ): "plan" | "auto" | "daily_brief" | undefined {
-  return parseTaskCommand(task) ? "auto" : requestedMode;
+  return taskCommandNamed(command) ? "auto" : requestedMode;
+}
+
+/**
+ * The turn's task for the commands the runtime expands itself. The run's task is what the user's
+ * device approved, exactly (their text, or the data plane's "Reply to message …" for a thread
+ * message), and claw-auth adds no instructions; `task` here is the runtime's marker for it, which
+ * the data plane fills in at each model call. claw-auth names the command (the run's
+ * `dataPlane.task.command`): `/compact` (claw also compacts the session first) and `/goal`, the
+ * first turn of a loop (later turns are the data plane's own templates).
+ */
+export function expandedCommandTask(command: string | undefined, task: string): string {
+  if (command === "/compact") {
+    return (
+      "The user ran /compact. Summarize the conversation so far concisely so we can continue with a smaller context. " +
+      "If their request below names what to focus on, focus on that. Then we continue.\n\n" +
+      `The user's request: ${task}`
+    );
+  }
+  if (command === "/goal") {
+    return (
+      "You are in an autonomous /goal loop. Continue making progress.\n\n" +
+      "Exit condition: the one the user set in their request below (what follows /goal, when they wrote it).\n\n" +
+      `The user's request: ${task}\n\n` +
+      "The system will judge after each turn whether the condition is met. If you cannot make further progress without human input, say so explicitly so the judge can stop the loop."
+    );
+  }
+  return task;
 }

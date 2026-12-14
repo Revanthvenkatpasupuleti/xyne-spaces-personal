@@ -40,11 +40,14 @@ import {
   generateUserColor,
 } from '../../../hooks/useCanvasYjsProvider';
 import { useAuth } from '../../../hooks/useAuth';
+import { isDocumentEmpty, useCanvasDbSnapshot } from '../../../hooks/useCanvasDbSnapshot';
 import { useSelf, useUsers, searchUsers } from '../../../hooks/useUsers';
 import { Button } from '../../ui/Button';
 import { useUserGroups } from '../../../hooks/useUserGroup';
 import { logger, Event } from '../../../utils/logger';
 import { useZero } from '../../../hooks/useZero';
+import type { ReadonlyJSONValue } from '@rocicorp/zero';
+import type { CanvasStoredContent } from '@xyne/shared/crypto/canvasBlob';
 import { queries } from '../../../zero/queries';
 import { useCachedQuery } from '../../../hooks/useCachedQuery';
 import { useCanvasConnectId } from '../../../hooks/useCanvasConnectId';
@@ -66,7 +69,12 @@ import { insertGroupMention } from 'blocknote-layout-extensions';
 import { buildMentionProps, CanvasMentionContext } from '../CanvasMentionSpec';
 import { useCanvasBlockShortcuts, withBlockShortcutBadges } from '../canvasBlockShortcuts';
 import { withHeadingsTogether, withUnifiedUpload } from '../canvasSlashMenu';
-import { canvasSchema, canvasTableOptions, canvasTiptapOptions } from '../canvasSchema';
+import {
+  canvasSchema,
+  canvasLinkOptions,
+  canvasTableOptions,
+  canvasTiptapOptions,
+} from '../canvasSchema';
 import { createElement } from 'react';
 import { RiGroupLine } from 'react-icons/ri';
 import Avatar from '../../ui/Avatar/Avatar';
@@ -146,6 +154,7 @@ interface CollaborativeCanvasEditorProps {
   canvasCreatedBy?: string | undefined;
   /** Effective role of current user on this canvas */
   currentUserRole?: CanvasRole | null;
+  onShareCanvas?: ((canvasId: string) => void) | undefined;
   /** Scrolls with the document, above its first block. */
   header?: React.ReactNode;
   /** Shows the headings as an "On this page" list on the right. */
@@ -177,6 +186,7 @@ export const CollaborativeCanvasEditor = forwardRef<
       canvasParticipants: preloadedParticipants,
       canvasCreatedBy,
       currentUserRole,
+      onShareCanvas,
       header,
       pinnedOutline = false,
     },
@@ -203,8 +213,17 @@ export const CollaborativeCanvasEditor = forwardRef<
       (user?.email ? String(user.email).split('@')[0] : undefined) ||
       'Anonymous';
     const currentUserColor = generateUserColor(currentUserId);
+    const [canvasRow] = useCachedQuery(queries.getCanvas({ canvasId }), {
+      enabled: Boolean(canvasId),
+    });
+    const rowContent = (
+      canvasRow as { content?: CanvasStoredContent | ReadonlyJSONValue } | undefined
+    )?.content;
 
     const {
+      docId,
+      doc,
+      migrationEnabled,
       fragment,
       provider,
       awareness,
@@ -220,7 +239,7 @@ export const CollaborativeCanvasEditor = forwardRef<
       userName: currentUserName,
       userColor: currentUserColor,
       channelId,
-      title,
+      rowContent,
     });
 
     useEffect(() => {
@@ -253,6 +272,7 @@ export const CollaborativeCanvasEditor = forwardRef<
       ...(onFileUpload ? { uploadFile: onFileUpload } : {}),
       resolveFileUrl,
       tables: canvasTableOptions,
+      links: canvasLinkOptions,
       _tiptapOptions: canvasTiptapOptions,
     };
 
@@ -523,6 +543,50 @@ export const CollaborativeCanvasEditor = forwardRef<
       }
     }, [editor]);
 
+    // A replace before the first sync would be merged with, not replace, the doc that arrives.
+    // Version restore needs this: a sealed version is written only by this editor.
+    const canReplace = isEditorReady && isCollaborationReady;
+    const canReplaceRef = useRef(canReplace);
+    canReplaceRef.current = canReplace;
+    const pendingReplaceRef = useRef<PartialBlock[] | null>(null);
+    const replaceNow = useCallback(
+      (blocks: PartialBlock[]): void => {
+        const editorTyped = editor as unknown as BlockNoteEditor<
+          BlockSchema,
+          InlineContentSchema,
+          StyleSchema
+        >;
+        const nextBlocks = JSON.parse(JSON.stringify(blocks)) as Parameters<
+          typeof editorTyped.replaceBlocks
+        >[1];
+        editorTyped.replaceBlocks(editorTyped.document, nextBlocks);
+      },
+      [editor],
+    );
+    useEffect(() => {
+      const pending = pendingReplaceRef.current;
+      if (!canReplace || !pending) return;
+      pendingReplaceRef.current = null;
+      replaceNow(pending);
+    }, [canReplace, replaceNow]);
+
+    const replaceDbBlocks = useCallback(
+      (blocks: unknown[]): void => replaceNow(blocks as PartialBlock[]),
+      [replaceNow],
+    );
+    useCanvasDbSnapshot({
+      docId,
+      doc,
+      provider,
+      editor,
+      content: rowContent,
+      migrationEnabled,
+      awareness,
+      canWrite: !isReadOnly,
+      ready: canReplace,
+      replaceBlocks: replaceDbBlocks,
+    });
+
     const hasMigratedContentRef = useRef(false);
 
     useEffect(() => {
@@ -530,7 +594,8 @@ export const CollaborativeCanvasEditor = forwardRef<
         !editor ||
         !isEditorReady ||
         !isCollaborationReady ||
-        !initialLegacyContent ||
+        // A content-encrypted canvas row holds a blob, opened by useCanvasDbSnapshot.
+        !Array.isArray(initialLegacyContent) ||
         initialLegacyContent.length === 0 ||
         hasMigratedContentRef.current
       ) {
@@ -538,15 +603,7 @@ export const CollaborativeCanvasEditor = forwardRef<
       }
 
       const currentBlocks = editor.document;
-      const firstBlock = currentBlocks[0];
-      const isDocumentEmpty =
-        currentBlocks.length === 0 ||
-        (currentBlocks.length === 1 &&
-          firstBlock?.type === 'paragraph' &&
-          (!firstBlock.content ||
-            (Array.isArray(firstBlock.content) && firstBlock.content.length === 0)));
-
-      if (isDocumentEmpty) {
+      if (isDocumentEmpty(currentBlocks)) {
         editor.replaceBlocks(currentBlocks, initialLegacyContent);
         hasMigratedContentRef.current = true;
         // Reset auto-focus so cursor-at-end logic runs again after content is loaded
@@ -617,15 +674,8 @@ export const CollaborativeCanvasEditor = forwardRef<
         handleThemeChange,
         getBlocks: () => JSON.parse(JSON.stringify(editor.document)) as PartialBlock[],
         replaceContent: (blocks: PartialBlock[]) => {
-          const editorTyped = editor as unknown as BlockNoteEditor<
-            BlockSchema,
-            InlineContentSchema,
-            StyleSchema
-          >;
-          const nextBlocks = JSON.parse(JSON.stringify(blocks)) as Parameters<
-            typeof editorTyped.replaceBlocks
-          >[1];
-          editorTyped.replaceBlocks(editorTyped.document, nextBlocks);
+          if (canReplaceRef.current) replaceNow(blocks);
+          else pendingReplaceRef.current = blocks;
         },
         exportMarkdown: (title: string) =>
           exportCanvasAsMarkdown(
@@ -638,7 +688,7 @@ export const CollaborativeCanvasEditor = forwardRef<
         toggleComments: () => setIsCommentsOpen(open => !open),
         selectedTheme,
       }),
-      [editor, handlePresent, handleThemeChange, selectedTheme, setIsCommentsOpen],
+      [editor, handlePresent, handleThemeChange, replaceNow, selectedTheme, setIsCommentsOpen],
     );
 
     useScope('canvas', isFocused);
@@ -807,7 +857,7 @@ export const CollaborativeCanvasEditor = forwardRef<
         <div className='relative flex min-h-0 flex-1 overflow-hidden'>
           {(connectionFailed || isReconnecting) && (
             <div
-              className='absolute right-3 top-3 z-20 flex items-center gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1 text-xs text-destructive shadow-sm'
+              className='absolute right-3 top-3 z-20 flex items-center gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1 text-xs text-destructive shadow-xs'
               title={
                 isReconnecting
                   ? 'Reconnecting to the canvas...'
@@ -903,6 +953,7 @@ export const CollaborativeCanvasEditor = forwardRef<
                 onSelectBlock={focusCommentBlock}
                 onBeforeCreateThread={applyCommentAnchorStyle}
                 onCreateThreadCreated={clearActiveCommentAnchor}
+                onShareCanvas={onShareCanvas}
                 onCreateThreadFailed={removeCommentAnchorStyle}
               />
             )}
@@ -924,6 +975,7 @@ export const CollaborativeCanvasEditor = forwardRef<
               onClose={closeInlineCommentThread}
               onBeforeCreateThread={applyCommentAnchorStyle}
               onCreateThreadCreated={finishInlineCommentDraft}
+              onShareCanvas={onShareCanvas}
               onCreateThreadFailed={removeCommentAnchorStyle}
             />
           )}

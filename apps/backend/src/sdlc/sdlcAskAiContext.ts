@@ -1,3 +1,5 @@
+import type { UnreadableString } from '@xyne/spec';
+import { sealedText, type SealedText } from '@/services/encryption/egress';
 import {
   buildSdlcTicketLifecycleInstruction,
   buildSdlcWorkDeliveryInstruction,
@@ -5,7 +7,8 @@ import {
 
 export interface SdlcAskAiSelectedArtifact {
   canvasId: string;
-  title: string;
+  /** The canvas title (sealed). */
+  title: UnreadableString;
   artifactKind: 'ARTIFACT' | 'WIKI';
 }
 
@@ -18,7 +21,7 @@ export function resolveSdlcAskAiArtifactKind(
 }
 
 export function resolveSdlcAskAiSelectedArtifact(
-  canvas: { id: string; title: string; artifactType: string | null | undefined } | null | undefined
+  canvas: { id: string; title: UnreadableString; artifactType: string | null | undefined } | null | undefined
 ): SdlcAskAiSelectedArtifact | undefined {
   const artifactKind = resolveSdlcAskAiArtifactKind(canvas?.artifactType);
   return canvas && artifactKind
@@ -35,18 +38,24 @@ interface SdlcAskAiContextInput {
   channelId: string;
   /** The hub's other repositories. Named so the agent knows they exist; only `repo` is sandboxed. */
   otherRepos?: Array<{ id: string; name: string; url: string }>;
-  linkedContext: string[];
+  /** Each linked item as SealedText: its sealed text stays apart until the run is sent. */
+  linkedContext: SealedText[];
   selectedArtifact?: SdlcAskAiSelectedArtifact;
 }
 
-export function buildSdlcAskAiContext(input: SdlcAskAiContextInput): string {
+/** `items` joined with `separator`, the sealed parts kept apart. */
+function joinSealedText(items: readonly (string | SealedText)[], separator: string): SealedText {
+  return items.flatMap((item, index) => [...(index > 0 ? [separator] : []), ...(typeof item === 'string' ? [item] : item)]);
+}
+
+export function buildSdlcAskAiContext(input: SdlcAskAiContextInput): SealedText {
   const repositoryAccessInstruction =
-    'SDLC repository access is write-capable whenever the repository credential allows it; when live code is required, call sandbox-create, then sdlc-repository-access with the repository id, and clone with the exact cloneUrl it returns. Capability does not authorize mutation. For questions, PRDs, Tech Docs, reviews, and other non-implementation requests, inspect only: do not modify files, run builds or services, create commits, push, or create pull requests. Mutate the repository only when the user explicitly requests implementation work.';
+    'SDLC repository access can fetch and push for the repositories on the sandbox\'s own list (git goes through the git gateway; the sandbox holds no login); when live code is required, call sandbox-repo-setup: the sandbox is the agent\'s pinned sandbox profile, with its repositories already cloned. Capability does not authorize mutation. For questions, PRDs, Tech Docs, reviews, and other non-implementation requests, inspect only: do not modify files, run builds or services, create commits, push, or create pull requests. Mutate the repository only when the user explicitly requests implementation work.';
   const implementationInstruction = `For an explicit implementation request, follow the approved repository conventions, create a safe non-default branch, and make only the requested changes. ${buildSdlcWorkDeliveryInstruction()} After remote push succeeds, call spaces-sdlc-create-pull-request exactly once. The backend creates and verifies the pull request, as a draft unless every check passed and the change is ready for review; never use a generic GitHub or Bitbucket tool. ${buildSdlcTicketLifecycleInstruction()}`;
-  const selectedArtifactInstruction = input.selectedArtifact
-    ? [
+  const selectedArtifactInstruction: string | SealedText = input.selectedArtifact
+    ? joinSealedText([
         '# Selected SDLC artifact',
-        `Title: ${input.selectedArtifact.title}`,
+        sealedText`Title: ${input.selectedArtifact.title}`,
         `Artifact kind: ${input.selectedArtifact.artifactKind}`,
         `Canvas ID: ${input.selectedArtifact.canvasId}`,
         `Repository ID: ${input.repo.id}`,
@@ -56,7 +65,7 @@ export function buildSdlcAskAiContext(input: SdlcAskAiContextInput): string {
               `When the user asks to modify this selected artifact, call spaces-sdlc-write-artifact with action update, canvasId ${input.selectedArtifact.canvasId}, and the complete updated markdown. Do not create a replacement artifact and do not fall back to generic canvas mutation tools.`,
             ]
           : []),
-      ].join('\n')
+      ], '\n')
     : 'No SDLC artifact is currently selected.';
   const canvasPreflight = [
     'For every non-implementation request, begin with this repository-knowledge preflight before using repository sandbox tools:',
@@ -65,13 +74,13 @@ export function buildSdlcAskAiContext(input: SdlcAskAiContextInput): string {
     '3. If those canvases fully and consistently support the requested answer or artifact, use them directly without opening a repository sandbox.',
     '4. If evidence is missing, incomplete, ambiguous, stale, or inconsistent, inspect the pinned repository in the sandbox while obeying the non-mutation rule above. Current code is authoritative when it conflicts with Wiki or other canvases.',
     '5. If search returns no relevant canvas, say that explicitly and continue with repository inspection.',
-    '6. Call sdlc-repository-access at most once per repository. If it times out or fails, do not create another sandbox, clone through any other URL, or repeatedly retry. Use complete and consistent Wiki or Hub Knowledge evidence when it is sufficient.',
+    '6. Set up the repository sandbox at most once. If it times out or fails, do not create another sandbox, clone through any other URL, or repeatedly retry. Use complete and consistent Wiki or Hub Knowledge evidence when it is sufficient.',
     '7. If that evidence is insufficient, report that live code is unavailable and stop instead of guessing. Include the useful Wiki findings, the exact paths, symbols, or implementation questions you intended to inspect in code, and which claims remain unverified.',
     'Do not answer a substantive repository question without this preflight. Do not guess when repository knowledge is insufficient.',
     'Wiki pages may be outdated. Use them for orientation, then check the live code before stating how something works; when the Wiki and the code disagree, the code wins.',
   ].join('\n');
 
-  return [
+  return joinSealedText([
     '# SDLC repository mode',
     `Repository: ${input.repo.name} (${input.repo.url})`,
     `SDLC repository ID: ${input.repo.id}`,
@@ -92,6 +101,8 @@ export function buildSdlcAskAiContext(input: SdlcAskAiContextInput): string {
     'Use repository tools for live code rather than Vespa. For code answers, show the smallest relevant code excerpt first, then explain it and cite the exact repository-relative path, symbol, and line range. Do not claim code was indexed in Vespa and do not invent provider links.',
     'Claims drawn from Wiki, PRD, Tech Doc, Ticket, or conversation tools must retain the exact inline citation tokens returned by those tools. If sources disagree or a source category has no useful evidence, say so plainly.',
     '# Explicitly linked context',
-    input.linkedContext.join('\n\n') || 'No accessible linked context is available.',
-  ].join('\n\n');
+    input.linkedContext.length > 0
+      ? joinSealedText(input.linkedContext, '\n\n')
+      : 'No accessible linked context is available.',
+  ], '\n\n');
 }

@@ -1,14 +1,18 @@
 import { transaction } from '../base';
 import { FormsRepository, CreateFormWithFieldsInput } from '@/database/repositories/formsRepository';
 import { FormFieldInput, assertNoNameCollisions } from '@/utils/formFieldResolution';
-import { FormFieldType, serializeFieldOptions, FieldEnumOption, parseFieldOptions } from '@xyne/shared';
+import { FormFieldType, serializeFieldOptions, FieldEnumOption, parseFieldOptions, assertFieldTypeUnchanged } from '@xyne/shared';
 import { Prisma, FormFields } from '@prisma/client';
 import { EntitySequenceService } from '@/services/entitySequenceService';
 import { randomUUID } from 'crypto';
 import { resolveWorkspaceIdFromModel } from '@/database/tenant/workspace-utils';
 import type { LocalFieldDefinitionInput } from '@/database/repositories/formsRepository';
 import { serializeGlobalFieldEnum } from '@/utils/globalFieldEnum';
-
+import {
+  countFormEntityValues,
+  updateFormEntityValuePlacement,
+} from '@/database/repositories/formEntityValueRepository';
+import type { DbTx } from '@/database/db';
 
 export type FormFieldSequenceState = { formId: string; currentMaxSequence: number };
 
@@ -94,7 +98,7 @@ export function updateWithFieldsTx(self: FormsRepository, id: string, data: {
    * Reconcile a form's per-form membership rows (form_fields) against the incoming
    * field list. New definitions live in global_fields; legacy rows are kept in place.
    */
-export async function syncFormFields(tx: Prisma.TransactionClient, formId: string, workspaceId: string, projectId: string | undefined, fields: FormFieldInput[]): Promise<void> {
+export async function syncFormFields(tx: DbTx, formId: string, workspaceId: string, projectId: string | undefined, fields: FormFieldInput[]): Promise<void> {
     const existingRows = await tx.formFields.findMany({ where: { formId } });
     const existingByGlobalId = new Map<string, FormFields>();
     const existingById = new Map<string, FormFields>();
@@ -133,6 +137,7 @@ export async function syncFormFields(tx: Prisma.TransactionClient, formId: strin
 
         const existingLegacyRow = existingById.get(field.fieldId);
         if (existingLegacyRow && !existingLegacyRow.globalFieldId) {
+          assertFieldTypeUnchanged(existingLegacyRow.fieldType, field.fieldType, field.fieldName.trim());
           // Update the legacy row in place to keep its id + saved values stable.
           await tx.formFields.update({
             where: { id: existingLegacyRow.id },
@@ -184,7 +189,7 @@ export async function syncFormFields(tx: Prisma.TransactionClient, formId: strin
     await deleteRemovedMembershipRows(tx, formId, projectId, removedRows);
   }
 
-export async function resolveProjectIdForFormFields(tx: Prisma.TransactionClient, input: {
+export async function resolveProjectIdForFormFields(tx: DbTx, input: {
       workspaceId: string;
       projectId?: string;
     }): Promise<string> {
@@ -198,13 +203,13 @@ export async function resolveProjectIdForFormFields(tx: Prisma.TransactionClient
     return projectId;
   }
 
-export async function assertResolvedFieldNameUniqueness(self: FormsRepository, tx: Prisma.TransactionClient, formId: string): Promise<void> {
+export async function assertResolvedFieldNameUniqueness(self: FormsRepository, tx: DbTx, formId: string): Promise<void> {
     const membershipRows = await tx.formFields.findMany({ where: { formId } });
     const resolvedFields = await self.resolveMembershipRows(tx, formId, membershipRows);
     assertNoNameCollisions(resolvedFields);
   }
 
-export async function upsertGlobalMembershipRow(tx: Prisma.TransactionClient, formId: string, globalFieldId: string, sequenceNumber: number, isOptional: boolean, parentOptionId: string | null, existing?: FormFields): Promise<string> {
+export async function upsertGlobalMembershipRow(tx: DbTx, formId: string, globalFieldId: string, sequenceNumber: number, isOptional: boolean, parentOptionId: string | null, existing?: FormFields): Promise<string> {
     if (existing) {
       await tx.formFields.update({
         where: { id: existing.id },
@@ -237,7 +242,7 @@ export async function upsertGlobalMembershipRow(tx: Prisma.TransactionClient, fo
     return created.id;
   }
 
-export async function findOrCreateGlobalField(tx: Prisma.TransactionClient, projectId: string, def: LocalFieldDefinitionInput): Promise<string> {
+export async function findOrCreateGlobalField(tx: DbTx, projectId: string, def: LocalFieldDefinitionInput): Promise<string> {
     const fieldName = def.fieldName.trim();
     const existing = await tx.globalField.findFirst({
       where: {
@@ -280,7 +285,7 @@ export async function findOrCreateGlobalField(tx: Prisma.TransactionClient, proj
     return created.id;
   }
 
-export async function findOrCreateLegacyField(tx: Prisma.TransactionClient, formId: string, def: LocalFieldDefinitionInput, isOptional: boolean, sequenceState: FormFieldSequenceState): Promise<string> {
+export async function findOrCreateLegacyField(tx: DbTx, formId: string, def: LocalFieldDefinitionInput, isOptional: boolean, sequenceState: FormFieldSequenceState): Promise<string> {
     const fieldName = def.fieldName.trim();
     const existing = await tx.formFields.findFirst({
       where: {
@@ -328,7 +333,7 @@ export async function findOrCreateLegacyField(tx: Prisma.TransactionClient, form
     return created.id;
   }
 
-export async function updateGlobalFieldDefinition(tx: Prisma.TransactionClient, formId: string, globalFieldId: string, def: LocalFieldDefinitionInput): Promise<void> {
+export async function updateGlobalFieldDefinition(tx: DbTx, formId: string, globalFieldId: string, def: LocalFieldDefinitionInput): Promise<void> {
     const existing = await tx.globalField.findUnique({
       where: { id: globalFieldId },
       select: { fieldName: true, fieldType: true, fieldEnum: true, fieldOptions: true },
@@ -336,6 +341,7 @@ export async function updateGlobalFieldDefinition(tx: Prisma.TransactionClient, 
     if (!existing) {
       throw new Error(`Field ${globalFieldId} does not belong to this form`);
     }
+    assertFieldTypeUnchanged(existing.fieldType, def.fieldType, def.fieldName.trim());
 
     // An option's id is a per-form parentOptionId's only anchor — if some other form has a
     // branch child pointing at an option this save is about to remove, that child would be
@@ -380,7 +386,7 @@ export async function updateGlobalFieldDefinition(tx: Prisma.TransactionClient, 
     }
   }
 
-export async function assertProjectScope(tx: Prisma.TransactionClient, projectId: string, workspaceId: string): Promise<void> {
+export async function assertProjectScope(tx: DbTx, projectId: string, workspaceId: string): Promise<void> {
     const project = await tx.project.findUnique({
       where: { id: projectId },
       select: { workspaceId: true },
@@ -391,7 +397,7 @@ export async function assertProjectScope(tx: Prisma.TransactionClient, projectId
 
   }
 
-export async function deleteRemovedMembershipRows(tx: Prisma.TransactionClient, formId: string, projectId: string | undefined, removedRows: FormFields[]): Promise<void> {
+export async function deleteRemovedMembershipRows(tx: DbTx, formId: string, projectId: string | undefined, removedRows: FormFields[]): Promise<void> {
     if (removedRows.length === 0) {
       return;
     }
@@ -403,11 +409,9 @@ export async function deleteRemovedMembershipRows(tx: Prisma.TransactionClient, 
           continue;
         }
 
-        const valueCount = await tx.formEntityValues.count({
-          where: {
-            formId,
-            fieldId: row.id,
-          },
+        const valueCount = await countFormEntityValues(tx, {
+          formId,
+          fieldId: row.id,
         });
         if (valueCount > 0) {
           throw new Error(`Cannot delete field "${row.fieldName ?? row.id}" because it has saved values`);
@@ -418,17 +422,18 @@ export async function deleteRemovedMembershipRows(tx: Prisma.TransactionClient, 
 
       const definitionId = await ensureLegacyGlobalField(tx, projectId, row);
       if (definitionId && definitionId !== row.id) {
-        await tx.formEntityValues.updateMany({
-          where: { formId, fieldId: row.id },
-          data: { fieldId: definitionId, updatedAt: new Date() },
-        });
+        await updateFormEntityValuePlacement(
+          tx,
+          { formId, fieldId: row.id },
+          { fieldId: definitionId, updatedAt: new Date() },
+        );
       }
 
       await tx.formFields.delete({ where: { id: row.id } });
     }
   }
 
-export async function ensureLegacyGlobalField(tx: Prisma.TransactionClient, projectId: string, row: FormFields): Promise<string | undefined> {
+export async function ensureLegacyGlobalField(tx: DbTx, projectId: string, row: FormFields): Promise<string | undefined> {
     if (row.globalFieldId) {
       return row.globalFieldId;
     }

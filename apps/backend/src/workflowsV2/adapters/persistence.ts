@@ -52,15 +52,14 @@ import type {
 import { GateCategory } from '@xyne/workflow-sdk';
 import { validateCredentialAuth, validateCredentialValues, WorkflowStatus } from '@xyne/workflow-sdk';
 import type { ResumePayload } from '@xyne/workflow-sdk/common';
+import type { ConversationFact } from '@xyne/workflow-sdk/conversational-flow';
 import type { Prisma } from '@prisma/client';
 import { db } from '@/database/client';
+import { forEachWorkspace } from '@/bypassAcl/tenantUtils';
 import { decrypt, encrypt } from '@/services/encryptionService';
 import {
   findActiveWorkflowsQuery,
-  listAllActiveWorkflowsQuery,
-  listAllFoldersQuery,
   countWorkflowsInFolderQuery,
-  getExecutionQuery,
 } from '@/bypassAcl/workflowServices';
 import { triggerTypeToEventType } from '@/automations/types/workflow-adapter';
 import {
@@ -78,8 +77,9 @@ import {
   decodeSeek,
   encodeCursor,
   encodeSeek,
+  findStepTitle,
   leafStepId,
-  readStepTitleFromConfig,
+  parseConfigOrNull,
   readTagsFromMetadata,
   notBacked,
   readNameFromMetadata,
@@ -99,6 +99,12 @@ const EXECUTION_EXTERNAL_WAIT = 'EXTERNAL_WAIT';
 
 /** The two states a step itself reports while parked. */
 const PARKED_STEP_STATUSES = ['EXTERNAL_WAIT', 'REVIEW_WAIT'] as const;
+
+/** Steps that can be the gate an approver sees — shared by the run filter and the step select. */
+const APPROVER_GATE_STEPS: Prisma.WorkflowStepWhereInput = {
+  status: { in: [...PARKED_STEP_STATUSES] },
+  OR: [{ stepSubType: GateCategory.WaitingOnApprover }, { stepSubType: null }],
+};
 
 /**
  * The seek half of a `(createdAt DESC, id DESC)` keyset page: everything sorting
@@ -122,6 +128,31 @@ const pickGate = <T extends { status: string | null; stepExecutorType: string }>
 ): T | undefined =>
   steps.find((step) => step.stepExecutorType !== 'conditional') ??
   steps.find((step) => step.status === EXECUTION_EXTERNAL_WAIT);
+
+/** Runs in the approvals queue; mirrors `pickGate`. AND-wrapped: `APPROVER_GATE_STEPS` has its own `OR`. */
+const pendingApprovalWhere = (
+  filter: XyneFilter,
+  workflowIds?: readonly string[],
+): Prisma.WorkflowExecutionWhereInput => ({
+  ...WORKFLOWS_SCOPE,
+  status: EXECUTION_EXTERNAL_WAIT,
+  workflow: { workspaceId: filter.workspaceId, ...WORKFLOWS_SCOPE },
+  workflowSteps: {
+    some: {
+      AND: [
+        APPROVER_GATE_STEPS,
+        { stepName: { not: null } },
+        {
+          OR: [
+            { stepExecutorType: { not: 'conditional' } },
+            { status: EXECUTION_EXTERNAL_WAIT },
+          ],
+        },
+      ],
+    },
+  },
+  ...(workflowIds && workflowIds.length > 0 ? { workflowId: { in: [...workflowIds] } } : {}),
+});
 
 export class PrismaPersistenceAdapter implements PersistenceAdapter<XyneFilter> {
   // ── Workflow definitions ───────────────────────────────────────────────────
@@ -196,6 +227,88 @@ export class PrismaPersistenceAdapter implements PersistenceAdapter<XyneFilter> 
   }
 
   /**
+   * Runs of one workflow created in `[since, until)`, newest first, each with its step trail
+   * (name, status, executor type), handed to `onPage` a page at a time for the Analytics tab.
+   *
+   * Step `data` (~0.1 MB a run) is never selected, so one page of small rows is all that is held.
+   * Runs page by keyset on the (workflowId, createdAt, id) index; a page's steps are one `IN` read.
+   */
+  async scanConversationFacts(
+    filter: XyneFilter,
+    params: { workflowId: string; since: Date; until: Date; pageSize: number },
+    onPage: (page: ConversationFact[]) => void,
+  ): Promise<{ truncated: boolean }> {
+    let after: { createdAt: Date; id: string } | undefined;
+    for (;;) {
+      const runs = await db.workflowExecution.findMany({
+        where: {
+          ...WORKFLOWS_SCOPE,
+          workflowId: params.workflowId,
+          workflow: { workspaceId: filter.workspaceId, ...WORKFLOWS_SCOPE },
+          // `lte` repeats the cursor as a plain range so the index scan starts at it; the OR below only settles ties.
+          createdAt: { gte: params.since, lt: params.until, ...(after ? { lte: after.createdAt } : {}) },
+          ...(after
+            ? {
+                OR: [
+                  { createdAt: { lt: after.createdAt } },
+                  { createdAt: after.createdAt, id: { gt: after.id } },
+                ],
+              }
+            : {}),
+        },
+        select: { id: true, status: true, createdAt: true, updatedAt: true },
+        // The index's own order (createdAt DESC, id ASC), so a page is read straight off it and stops at the limit.
+        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+        // One row past the page says whether there is more, without a count.
+        take: params.pageSize + 1,
+      });
+      const more = runs.length > params.pageSize;
+      const page = more ? runs.slice(0, params.pageSize) : runs;
+      if (page.length === 0) return { truncated: false };
+
+      const steps = await db.workflowStep.findMany({
+        where: { workflowExecutionId: { in: page.map((run) => run.id) }, stepExecutorType: { not: 'conditional' } },
+        select: {
+          workflowExecutionId: true,
+          stepName: true,
+          status: true,
+          stepExecutorType: true,
+          createdAt: true,
+          updatedAt: true,
+        },
+        // The analysis takes the first parked step as where a run stands, so the trail must be in run order.
+        orderBy: { createdAt: 'asc' },
+      });
+      const trails = new Map<string, ConversationFact['steps'][number][]>();
+      for (const step of steps) {
+        if (!step.stepName || !step.status) continue;
+        const trail = trails.get(step.workflowExecutionId) ?? [];
+        trail.push({
+          stepName: step.stepName.slice(step.stepName.lastIndexOf('/') + 1),
+          status: step.status,
+          executorType: step.stepExecutorType,
+          createdAt: step.createdAt,
+          updatedAt: step.updatedAt,
+        });
+        trails.set(step.workflowExecutionId, trail);
+      }
+      onPage(
+        page.map((run) => ({
+          id: run.id,
+          status: run.status,
+          createdAt: run.createdAt,
+          updatedAt: run.updatedAt,
+          steps: trails.get(run.id) ?? [],
+        })),
+      );
+
+      const last = page[page.length - 1];
+      if (!more || !last) return { truncated: false };
+      after = { createdAt: last.createdAt, id: last.id };
+    }
+  }
+
+  /**
    * Every visible run parked on a gate — the ONE pass `listPendingApprovals`,
    * `countPendingApprovals` and `pendingApprovalFacets` share, so they cannot
    * disagree about what "pending" means.
@@ -212,38 +325,43 @@ export class PrismaPersistenceAdapter implements PersistenceAdapter<XyneFilter> 
     workflowIds?: readonly string[],
   ): Promise<PendingApprovalRow[]> {
     const executions = await db.workflowExecution.findMany({
-      where: {
-        ...WORKFLOWS_SCOPE,
-        status: EXECUTION_EXTERNAL_WAIT,
-        workflow: { workspaceId: filter.workspaceId, ...WORKFLOWS_SCOPE },
-        ...(workflowIds && workflowIds.length > 0 ? { workflowId: { in: [...workflowIds] } } : {}),
-      },
+      where: pendingApprovalWhere(filter, workflowIds),
       select: {
         id: true,
         workflowId: true,
         createdAt: true,
-        workflow: { select: { metadata: true, context: true } },
+        workflow: { select: { metadata: true } },
         workflowSteps: {
-          where: {
-            status: { in: [...PARKED_STEP_STATUSES] },
-            OR: [{ stepSubType: GateCategory.WaitingOnApprover }, { stepSubType: null }],
-          },
+          where: APPROVER_GATE_STEPS,
           select: { stepName: true, status: true, stepExecutorType: true },
         },
       },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     });
 
-    const rows: PendingApprovalRow[] = [];
-    for (const execution of executions) {
+    const gated = executions.flatMap((execution) => {
       const gate = pickGate(execution.workflowSteps);
       // A run can report EXTERNAL_WAIT a moment before its step row lands. It is
       // not yet a reviewable gate, so it is not yet in the queue.
-      if (!gate?.stepName) continue;
+      return gate?.stepName ? [{ execution, stepName: gate.stepName }] : [];
+    });
 
+    // One config read and parse per workflow, not per run.
+    const workflowIdsInQueue = [...new Set(gated.map(({ execution }) => execution.workflowId))];
+    const configRows = await db.workflow.findMany({
+      where: { id: { in: workflowIdsInQueue }, workspaceId: filter.workspaceId, ...WORKFLOWS_SCOPE },
+      select: { id: true, context: true },
+    });
+    const parsedConfigs = new Map(
+      configRows.map((row) => [row.id, parseConfigOrNull(row.context)] as const),
+    );
+
+    const rows: PendingApprovalRow[] = [];
+    for (const { execution, stepName } of gated) {
       const metadata = execution.workflow?.metadata ?? null;
-      const displayName = leafStepId(gate.stepName);
-      const title = readStepTitleFromConfig(execution.workflow?.context ?? null, displayName);
+      const displayName = leafStepId(stepName);
+      const parsed = parsedConfigs.get(execution.workflowId);
+      const title = parsed ? findStepTitle(parsed, displayName) : null;
       const workflowName = readNameFromMetadata(metadata);
       const tags = readTagsFromMetadata(metadata);
 
@@ -252,7 +370,7 @@ export class PrismaPersistenceAdapter implements PersistenceAdapter<XyneFilter> 
         workflowId: execution.workflowId,
         ...(workflowName !== null ? { workflowName } : {}),
         pausedStepName: title ?? displayName,
-        pausedNodePath: gate.stepName,
+        pausedNodePath: stepName,
         createdAt: execution.createdAt,
         ...(tags !== null ? { tags } : {}),
       });
@@ -309,7 +427,7 @@ export class PrismaPersistenceAdapter implements PersistenceAdapter<XyneFilter> 
 
   /** The sidebar badge wants a number, so this is its own statement, not a page. */
   async countPendingApprovals(filter: XyneFilter): Promise<number> {
-    return (await this.pendingApprovalRows(filter)).length;
+    return db.workflowExecution.count({ where: pendingApprovalWhere(filter) });
   }
 
   /** Describes the WHOLE visible set, which is why it is not derived from a page. */
@@ -408,7 +526,14 @@ export class PrismaPersistenceAdapter implements PersistenceAdapter<XyneFilter> 
    * restart, which is inherently cross-tenant.
    */
   async listAllActiveWorkflows(): Promise<WorkflowRecord[]> {
-    return listAllActiveWorkflowsQuery();
+    // One workspace at a time, each read inside that workspace's scope.
+    const perWorkspace = await forEachWorkspace(
+      ['Workflow'],
+      'cold-start cron recovery: ACTIVE workflows, one workspace at a time',
+      'workflows-worker',
+      async () => await db.workflow.findMany({ where: { ...WORKFLOWS_SCOPE, status: 'ACTIVE' } }),
+    );
+    return perWorkspace.flat().map(toWorkflowRecord);
   }
 
   async createWorkflow(data: {
@@ -496,12 +621,13 @@ export class PrismaPersistenceAdapter implements PersistenceAdapter<XyneFilter> 
   }
 
   /**
-   * SYSTEM integrity read — the reparent cycle check must see folders the caller
-   * cannot, or a hidden descendant lets a cycle through. These rows must never be
-   * returned to a caller.
+   * Every folder of the caller's workspace, for the reparent cycle check. A plain query: the
+   * folders ACL is the workspace, and a folder tree never leaves its workspace, so the check sees
+   * the whole tree. These rows must never be returned to a caller.
    */
   async listAllFolders(): Promise<FolderRecord[]> {
-    return listAllFoldersQuery();
+    const rows = await db.workflowFolder.findMany();
+    return rows.map(toFolderRecord);
   }
 
   /**
@@ -587,13 +713,20 @@ export class PrismaPersistenceAdapter implements PersistenceAdapter<XyneFilter> 
   }
 
   /**
-   * SYSTEM read. The worker calls this to discover which workspace an execution belongs
-   * to — i.e. *before* it can open a tenant context — so it must not itself be scoped by
-   * one. Without `runAsSystem` the ambient filter would reduce it to the caller's
-   * workspace, and in the worker (no context yet) it would return nothing at all.
+   * One execution, by id, under the caller's scope: in a request, the WorkflowExecution ACL (runs
+   * of the caller's workspace's workflows; a guest only those they can reach); in the worker, the
+   * run's own workspace, which the job opened.
    */
   async getExecution(executionId: string): Promise<ExecutionRecord | null> {
-    return getExecutionQuery(executionId);
+    const row = await db.workflowExecution.findUnique({
+      where: { id: executionId, ...WORKFLOWS_SCOPE },
+      include: {
+        workflow: { select: { metadata: true } },
+        workflowExecutionState: { select: { fireAt: true, origin: true, endReason: true } },
+      },
+    });
+    if (!row) return null;
+    return toExecutionRecord(row, row.workflow?.metadata ?? null, row.workflowExecutionState);
   }
 
   /**
@@ -728,6 +861,15 @@ export class PrismaPersistenceAdapter implements PersistenceAdapter<XyneFilter> 
   async getStepRows(executionId: string): Promise<StepRecord[]> {
     const rows = await db.workflowStep.findMany({
       where: { workflowExecutionId: executionId },
+      select: { stepName: true, status: true, stepExecutorType: true, data: true, stepSubType: true },
+    });
+    return rows.map(toStepRecord);
+  }
+
+  /** Parked rows only (control markers included); the SDK reads these on every pass and resume. */
+  async getOpenGateRows(executionId: string): Promise<StepRecord[]> {
+    const rows = await db.workflowStep.findMany({
+      where: { workflowExecutionId: executionId, status: { in: [...PARKED_STEP_STATUSES] } },
       select: { stepName: true, status: true, stepExecutorType: true, data: true, stepSubType: true },
     });
     return rows.map(toStepRecord);

@@ -17,7 +17,13 @@ import type {
   ValidationRule,
 } from '@xyne/shared';
 import { validateFlowDefinition, formatValidationErrors } from '@xyne/shared';
-import { flowActionService } from '@/services/flowActionService';
+import { flowActionService, signedCardRun, signedWriteAction } from '@/services/flowActionService';
+import {
+  clawCardRunSignature,
+  clawProofErrorText,
+  clawToolSignature,
+  ClawDeviceSigningError,
+} from '@/services/claw/clawDevice';
 import { toast } from 'sonner';
 import {
   presentFlowActionError,
@@ -296,12 +302,49 @@ export const FlowRenderer: React.FC<FlowRendererProps> = ({
             ? draftScope?.valuesForSubmit?.(validatedFlow, action.actionId)
             : null;
 
+        const values = draftValues
+          ? { ...stateRef.current.values, ...draftValues }
+          : stateRef.current.values;
+
+        // A Claw write card's approve/retry runs the tool: this browser signs exactly that call
+        // (approving the browser with the passkey first, from this click, when it has to). A click
+        // that starts an agent run (continue after a write, answers, plan approval, a proposed
+        // agent run, a /goal) is signed too: the card's message, the action and these values.
+        const writeCall =
+          action.type === 'submit'
+            ? signedWriteAction(validatedFlow, action.actionId, conversationId)
+            : null;
+        const cardRun =
+          action.type === 'submit'
+            ? signedCardRun(validatedFlow, action.actionId, conversationId, messageId)
+            : null;
+        let deviceSignature: string | undefined;
+        let runSignature: string | undefined;
+        if (writeCall || cardRun) {
+          try {
+            if (writeCall) deviceSignature = await clawToolSignature(writeCall);
+            if (cardRun) {
+              runSignature = await clawCardRunSignature(cardRun.conversation, cardRun.message, {
+                action: cardRun.action,
+                values,
+              });
+            }
+          } catch (signError) {
+            toast.error(
+              signError instanceof ClawDeviceSigningError
+                ? signError.message
+                : "Couldn't approve this from this browser. Try again.",
+            );
+            return false;
+          }
+        }
+
         const response = await flowActionService.execute({
+          ...(deviceSignature ? { deviceSignature } : {}),
+          ...(runSignature ? { runSignature } : {}),
           actionId: action.actionId,
           type: action.type,
-          values: draftValues
-            ? { ...stateRef.current.values, ...draftValues }
-            : stateRef.current.values,
+          values,
           flowJSON: validatedFlow,
           messageId,
           conversationId,
@@ -315,7 +358,7 @@ export const FlowRenderer: React.FC<FlowRendererProps> = ({
         });
 
         if (response.type === 'error') {
-          showFlowActionError(presentFlowActionError(response), action);
+          showFlowActionError(withProofCopy(presentFlowActionError(response), response), action);
           return false;
         }
         if (draftClaimsFlow && action.type === 'submit') {
@@ -335,7 +378,13 @@ export const FlowRenderer: React.FC<FlowRendererProps> = ({
             action.type === 'submit'
               ? (action as { errorMessage?: string }).errorMessage
               : undefined;
-          showFlowActionError(presentThrownFlowActionError(error, authorMessage), action);
+          showFlowActionError(
+            withProofCopy(
+              presentThrownFlowActionError(error, authorMessage),
+              (error as { responseData?: unknown } | null)?.responseData,
+            ),
+            action,
+          );
         }
         return false;
       } finally {
@@ -394,7 +443,7 @@ export const FlowRenderer: React.FC<FlowRendererProps> = ({
           <summary className='cursor-pointer text-muted-foreground'>
             Unsupported card (<code>{component.type}</code>) — update to view it properly
           </summary>
-          <pre className='mt-2 overflow-x-auto whitespace-pre-wrap break-words text-[11px] leading-snug'>
+          <pre className='mt-2 overflow-x-auto whitespace-pre-wrap wrap-break-word text-[11px] leading-snug'>
             {JSON.stringify(component, null, 2)}
           </pre>
         </details>
@@ -537,6 +586,20 @@ export const FlowRenderer: React.FC<FlowRendererProps> = ({
 };
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+
+/**
+ * Claw's refusal of a write that needed this browser's signature (or a connection delegation)
+ * comes back as its reason code; show what to do instead of the code.
+ */
+function withProofCopy(
+  presented: PresentedFlowActionError,
+  body: unknown,
+): PresentedFlowActionError {
+  const fields =
+    body && typeof body === 'object' ? (body as { message?: unknown; error?: unknown }) : {};
+  const text = clawProofErrorText(fields.message) ?? clawProofErrorText(fields.error);
+  return text ? { ...presented, text, retryable: false } : presented;
+}
 
 function findFieldInComponents(components: FlowComponent[], name: string): FlowComponent | null {
   for (const c of components) {

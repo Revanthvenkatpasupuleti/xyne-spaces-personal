@@ -245,7 +245,7 @@ const AIScreen = (): ReactElement => {
   // chat instead of clearing them — matching XyneAISidebar.
   const lastContextRef = useRef<ComposerContext | undefined>(undefined);
   const navigate = useNavigate();
-  const { selectedAgentSlug } = useSelectedAgent();
+  const { selectedAgentSlug, setSelectedAgentSlug } = useSelectedAgent();
   const isV2 = true;
   const effectiveAgentSlug = selectedAgentSlug;
   const { invalidateSessions: invalidateV2Sessions } = useV2SessionInvalidator();
@@ -497,6 +497,23 @@ const AIScreen = (): ReactElement => {
     },
     [],
   );
+
+  // Retry from the Agent Hub attention strip: pick the agent and send the task as the first turn.
+  // The ref guards StrictMode's double effect; clearing the state stops a reload resending.
+  const retryHandledRef = useRef(false);
+  useEffect(() => {
+    const retry = (location.state as { retry?: { agentSlug?: string; task?: string } } | null)
+      ?.retry;
+    if (!retry?.task) {
+      retryHandledRef.current = false;
+      return;
+    }
+    if (retryHandledRef.current) return;
+    retryHandledRef.current = true;
+    if (retry.agentSlug) setSelectedAgentSlug(retry.agentSlug);
+    handleComposerSubmit(retry.task);
+    void navigate(location.pathname + location.search, { replace: true, state: null });
+  }, [location, navigate, handleComposerSubmit, setSelectedAgentSlug]);
 
   // Switching agents opens a fresh conversation scoped to that agent but
   // PRESERVES the user's composer selections (channels, KB, web search, …),
@@ -819,7 +836,7 @@ const AIScreen = (): ReactElement => {
               workspaceControlsRef={workspaceControlsRef}
             >
               {isDragging && !showChatView && (
-                <div className='pointer-events-none absolute inset-0 z-50 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-primary/50 bg-background/95 backdrop-blur-sm'>
+                <div className='pointer-events-none absolute inset-0 z-50 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-primary/50 bg-background/95 backdrop-blur-xs'>
                   <div className='flex flex-col items-center gap-3'>
                     <div className='rounded-full bg-primary/10 p-4'>
                       <Upload className='h-8 w-8 text-primary' />

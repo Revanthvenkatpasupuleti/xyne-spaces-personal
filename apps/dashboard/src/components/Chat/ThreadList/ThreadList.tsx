@@ -57,7 +57,7 @@ type ThreadListProps = {
     overlays the top edge of the composer. Mirrors the virtualizer `paddingEnd` in
     ChatListV4. Applied as padding-bottom on the scroll container, so scroll-to-bottom
     (`scrollHeight - clientHeight`) naturally lands with the last message clear of it. */
-const ACTIVITY_BAR_PADDING = 28;
+const ACTIVITY_BAR_PADDING = 16;
 
 /** Breathing room at both edges before a keyboard-selected row counts as visible. */
 const SELECTION_VIEWPORT_PADDING = 8;
@@ -627,7 +627,7 @@ const ThreadList = ({
           data-component='ThreadList'
           ref={scrollContainerRef}
           onClickCapture={handleMessageListClick}
-          className='h-full overflow-auto no-scrollbar pt-9'
+          className='h-full overflow-auto no-scrollbar pt-4'
           style={{ paddingBottom: ACTIVITY_BAR_PADDING }}
         >
           <div ref={scrollContentRef}>
@@ -705,7 +705,7 @@ const ThreadList = ({
                         {threadMessages.length - 1}{' '}
                         {threadMessages.length - 1 === 1 ? 'reply' : 'replies'}
                       </span>
-                      <div className='flex-1 bg-border w-full h-[1px]'></div>
+                      <div className='flex-1 bg-border w-full h-px'></div>
                     </div>
                   )}
                 </div>
@@ -755,7 +755,7 @@ const ThreadList = ({
         data-component='ThreadList'
         ref={scrollContainerRef}
         onClickCapture={handleMessageListClick}
-        className='h-full overflow-auto no-scrollbar pt-9'
+        className='h-full overflow-auto no-scrollbar pt-4'
         style={{ paddingBottom: ACTIVITY_BAR_PADDING }}
       >
         <div ref={scrollContentRef}>
@@ -779,7 +779,7 @@ const ThreadList = ({
                 {index === firstUnreadReplyIndex && (
                   <div className='relative py-3'>
                     <div className='absolute left-0 right-0 top-1/2 h-px bg-destructive z-0'></div>
-                    <div className='relative z-5 flex items-center justify-center'>
+                    <div className='relative flex items-center justify-center'>
                       <span className='text-xs text-destructive bg-background px-2 font-medium'>
                         New Messages
                       </span>
@@ -815,7 +815,7 @@ const ThreadList = ({
                         {visibleMessages.length - 1}{' '}
                         {visibleMessages.length - 1 === 1 ? 'reply' : 'replies'}
                       </span>
-                      <div className='flex-1 bg-border w-full h-[1px]'></div>
+                      <div className='flex-1 bg-border w-full h-px'></div>
                     </div>
                   )}
                 {/* Show collapse/expand button after first message when in collapsed mode */}
@@ -833,7 +833,7 @@ const ThreadList = ({
                         Show {hiddenCount} older {hiddenCount === 1 ? 'reply' : 'replies'}
                       </span>
                     </button>
-                    <div className='flex-1 bg-border h-[1px]'></div>
+                    <div className='flex-1 bg-border h-px'></div>
                   </div>
                 )}
               </div>
@@ -850,7 +850,7 @@ const ThreadList = ({
                 <ChevronUp className='w-3.5 h-3.5 text-muted-foreground group-hover:text-foreground' />
                 <span>Collapse thread</span>
               </button>
-              <div className='flex-1 bg-border h-[1px]'></div>
+              <div className='flex-1 bg-border h-px'></div>
             </div>
           )}
         </div>

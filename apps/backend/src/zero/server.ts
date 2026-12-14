@@ -21,13 +21,12 @@ import {
 } from './vespa-injection';
 import {
   createSideEffectJobsAccumulator,
-  processSideEffectJobs,
   SideEffectJobsAccumulator,
 } from './side-effects';
 import { vespaQueue } from '@/queues/vespaQueue';
 import { db } from '@/database/client';
 import { DatabaseClient } from '@/database/client';
-import { runWithContext } from '@/database/tenant/context';
+import { processSideEffectJobsInWorkspace } from '@/bypassAcl/workspace/zero';
 import { NAMESPACE } from '@/vespa/vespaConfig';
 import { VespaOperationType } from './vespa-injection/core/mapper';
 import { wrapTransactionWithACL } from './acl';
@@ -36,7 +35,8 @@ import type { AuditJobsAccumulator } from './audit';
 import { decryptQueryResult } from './encryption-interceptor';
 import { executeFlatCatalogQuery, NOT_FLAT } from './flat-catalog-query';
 import { prepareEncryptedMutations, runEncryptedMutation, type MutationEncryptionContext } from './encryptedMutation';
-import type { DerivedFacts } from '@xyne/shared';
+import { runWithMutatorName } from './zeroMetrics';
+import type { DerivedFacts } from '@xyne/spec';
 import { config } from '@/config/env';
 import { checkRateLimit } from '@/services/zeroRateLimiter';
 import { superpositionClient } from '@/services/superpositionClient';
@@ -322,7 +322,9 @@ export async function handleMutate(request: Request, enc?: MutationEncryptionCon
           );
           const mutator = mustGetMutator(mutators, mutatorName);
           return runEncryptedMutation(args, prepared, async (mutationArgs, derived) => {
-            const result = await mutator.fn({ tx: wrappedTx, args: mutationArgs as typeof args, ctx: context });
+            const result = await runWithMutatorName(mutatorName, () =>
+              mutator.fn({ tx: wrappedTx, args: mutationArgs as typeof args, ctx: context }),
+            );
             attachDerivedToMessageJobs(mutationSideEffectJobs, mutationArgs, derived);
             return result;
           });
@@ -424,17 +426,11 @@ export async function handleMutate(request: Request, enc?: MutationEncryptionCon
     // from authData.workspaceId so the stamp fills workspaceId on every side-effect create (message,
     // conversation, ticketActivity, …). Fire-and-forget is fine — AsyncLocalStorage propagates to the
     // async chain scheduled inside the callback.
-    // Runs as the requesting user so handler ACLs stay in force; the workspace-wide fan-outs
-    // inside elevate themselves via withWorkspaceScope.
-    void runWithContext(
-      {
-        userId: authData.sub,
-        workspaceId: authData.workspaceId,
-        role: authData.role,
-        orgRole: authData.orgRole,
-        memberId: authData.memberId,
-      },
-      () => processSideEffectJobs(sideEffectJobs, context),
+    // Workspace scope, recorded in the audit as the requesting user.
+    void processSideEffectJobsInWorkspace(
+      { userId: authData.sub, workspaceId: authData.workspaceId },
+      sideEffectJobs,
+      context,
     );
 
     return result;
@@ -528,10 +524,10 @@ export async function handleQueries(request: Request): Promise<any> {
   syncConnectQueryFlag();
 
   try {
-    const result = await handleQueryRequest(
+    const result = await handleQueryRequest({
       // zero's QueryRequestHandler type is sync-only but the runtime awaits the
       // handler result, so returning a promise (typed as any) is safe.
-      (queryName, args): any =>
+      handler: (queryName, args): any =>
         (async () => {
           capturedQueryName = queryName;
           recordConnectQueryMode(queryName, args);
@@ -545,8 +541,11 @@ export async function handleQueries(request: Request): Promise<any> {
           return scopeQueryToTenant(query.fn({ args, ctx: context }), context, queryName);
         })(),
       schema,
-      request
-    );
+      request,
+      // Returned as the response's `userID`: the sync server admits a connection, and
+      // pins its client group, only by the user this endpoint authenticated.
+      userID: authData.sub,
+    });
 
     const latency = Date.now() - startTime;
     getZeroQueryLatency().record(latency, { query: capturedQueryName || 'unknown' });
@@ -871,7 +870,7 @@ export async function runCatalogMutation(
     // Args are validated by the mutator's own zod schema; the cast only satisfies
     // Zero's ReadonlyJSONValue parameter type.
     await runEncryptedMutation(preparedArgs, prepared, async (mutationArgs, derived) => {
-      await mutator.fn({ tx: wrappedTx, args: mutationArgs as never, ctx });
+      await runWithMutatorName(name, () => mutator.fn({ tx: wrappedTx, args: mutationArgs as never, ctx }));
       attachDerivedToMessageJobs(sideEffectJobs, mutationArgs, derived);
     });
     // Audit tables live outside the Zero graph (non_zero schema); the flush is
@@ -930,15 +929,10 @@ export async function runCatalogMutation(
   // from authData.workspaceId so the stamp fills workspaceId on every side-effect create (message,
   // conversation, ticketActivity, …). Fire-and-forget is fine — AsyncLocalStorage propagates to the
   // async chain scheduled inside the callback.
-  void runWithContext(
-    {
-      userId: authData.sub,
-      workspaceId: authData.workspaceId,
-      role: authData.role,
-      orgRole: authData.orgRole,
-      memberId: authData.memberId,
-    },
-    () => processSideEffectJobs(sideEffectJobs, ctx),
+  void processSideEffectJobsInWorkspace(
+    { userId: authData.sub, workspaceId: authData.workspaceId },
+    sideEffectJobs,
+    ctx,
   );
 }
 

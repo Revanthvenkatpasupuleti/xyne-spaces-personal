@@ -2,11 +2,16 @@ import { InstalledAppsRepository } from '@/database/repositories/installedAppsRe
 import { isValidUrl } from '@/utils/urlUtils';
 import { BaseAppEvent } from '@/apps/types';
 import { logger } from '@/utils/logger';
+import { config } from '@/config/env';
+import { getEncryptionProvider } from '@/services/encryption';
+import type { CanvasRefs } from '@/utils/canvasRef';
 import { decrypt } from '@/services/encryptionService';
 import { prepareAppWebhookDispatch } from './appUrlResolver';
 import { safeWebhookFetch } from '@/utils/ssrfGuard';
+import { externalBody, type ExternalResponse } from '@/services/encryption/egress';
 import crypto from 'crypto';
 import { repositories } from '@/database/repositories';
+import { agentInstallsForUsers, dispatchAgentEvent } from '@/claw/events';
 
 const installedAppsRepository = new InstalledAppsRepository();
 
@@ -22,8 +27,11 @@ export async function sendWebhookNotification(
     webhookUrl: string,
     event: BaseAppEvent,
     signingSecret: string,
-): Promise<{ status: number; body: unknown }> {
-    const payload = JSON.stringify(event);
+    canvasRefs?: CanvasRefs,
+): Promise<ExternalResponse> {
+    // Sealed fields (message content, file names, call titles) go out as the values they hold:
+    // ciphertext the egress proxy opens inside its seal, or the text when nothing is encrypted.
+    const payload = externalBody(event);
     const signature = signWebhookPayload(payload, signingSecret);
 
     const { url, headers, isInternal } = await prepareAppWebhookDispatch(webhookUrl, {
@@ -31,6 +39,19 @@ export async function sendWebhookNotification(
         'X-Xyne-Signature': signature,
         'X-Source': 'XyneSpaces',
     });
+
+    // External bots get their events from the egress transit proxy: the encryption service
+    // signs and seals the event to the proxy's key, so only the proxy can read it or see
+    // where it goes. Internal targets (trusted in-cluster pods) stay direct.
+    if (config.internal.transitProxyEgressUrl && !isInternal) {
+        return deliverViaEgressProxy(url, payload, signingSecret, event, canvasRefs);
+    }
+    // `{{canvasRef:…}}` is filled in only by the egress proxy; the backend can't.
+    // TODO(claw-enc): the only internal target, claw-auth, ignores CALL_SUMMARY_READY today. If it
+    // starts using it, send an empty summary and let it read the canvas by canvasId.
+    if (canvasRefs) {
+        throw new Error('An encrypted canvas can be delivered only through the egress transit proxy');
+    }
 
     try {
         const init: RequestInit = {
@@ -60,10 +81,56 @@ export async function sendWebhookNotification(
 
         let body: unknown = text;
         try { body = text ? JSON.parse(text) : undefined; } catch { /* keep raw text */ }
-        return { status: response.status, body };
+        return { status: response.status, body, viaGateway: false };
     } catch (error) {
         throw error;
     }
+}
+
+/**
+ * Deliver one event through the egress transit proxy (`POST <egress>/deliver { sealed }`).
+ * The proxy answers `{ status, body }` with the bot's own reply; a non-2xx from the bot fails
+ * the delivery the same way a direct fetch does.
+ */
+async function deliverViaEgressProxy(
+    webhookUrl: string,
+    payload: string,
+    signingSecret: string,
+    event: BaseAppEvent,
+    canvasRefs?: CanvasRefs,
+): Promise<ExternalResponse> {
+    const { sealed } = await getEncryptionProvider().sealEvent({
+        ...(canvasRefs ? { canvasRefs: canvasRefs.refs, canvasRefNonce: canvasRefs.nonce } : {}),
+        proxyClient: { role: 'egress', version: config.internal.transitProxyEgressKeyVersion },
+        body: payload,
+        ...('workspaceId' in event.payload && event.payload.workspaceId ? { workspaceId: event.payload.workspaceId } : {}),
+        target: { type: 'webhook', url: webhookUrl, signingSecret },
+    });
+    const response = await fetch(`${config.internal.transitProxyEgressUrl}/deliver`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sealed }),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(config.internal.transitProxyEgressTimeoutMs),
+    });
+    const text = await response.text().catch(() => '');
+    // a reply may echo the canvas text the proxy put in; keep it out of errors and logs.
+    const shown = (body: unknown) => (canvasRefs ? 'withheld, the event carried canvas text' : typeof body === 'string' && body ? body : 'no body');
+    if (!response.ok) {
+        throw new Error(`Egress transit proxy refused the delivery with status ${response.status}: ${shown(text)}`);
+    }
+    const result = (JSON.parse(text) as { status?: unknown; body?: unknown });
+    const status = typeof result.status === 'number' ? result.status : 0;
+    if (status < 200 || status >= 300) {
+        throw new Error(`Webhook request failed with status ${status}`);
+    }
+    logger.info('[handleAppMentionEvents] Delivered webhook through the egress transit proxy', {
+        eventType: event.eventType,
+        status,
+    });
+    // The app's answer comes back encrypted for this lane (every string of it): only the facts
+    // a caller asks for are read, through gatewayAnswerFacts.
+    return { status, body: result.body, viaGateway: true };
 }
 
 export async function handleEventSubscriptionsForUsers(
@@ -74,7 +141,38 @@ export async function handleEventSubscriptionsForUsers(
         return;
     }
 
-    const installedAppsWithWebhooks = await installedAppsRepository.findWithWebhooksByUserIds(userIds);
+    const senderUserId = 'userId' in event.payload ? event.payload.userId : undefined;
+
+    // Claw agents (apps with an AGENT bot): delivered to claw-auth with a Spaces-signed,
+    // body-bound event token (claw/events.ts), never the app webhook + signing secret.
+    const agentUserIds = new Set<string>();
+    try {
+        const agents = await agentInstallsForUsers(userIds);
+        for (const agent of agents) agentUserIds.add(agent.botUserId);
+        agents
+            .filter((agent) => agent.botUserId !== senderUserId)
+            .map(async (agent) => {
+                try {
+                    await dispatchAgentEvent(agent, event);
+                } catch (error) {
+                    logger.error('Failed to deliver event to Claw agent', {
+                        appId: agent.appId,
+                        eventType: event.eventType,
+                        error: error instanceof Error ? error.message : String(error),
+                    });
+                }
+            });
+    } catch (error) {
+        logger.error('Failed to resolve Claw agent recipients', {
+            eventType: event.eventType,
+            error: error instanceof Error ? error.message : String(error),
+        });
+    }
+
+    // Normal apps only: an agent never gets the HMAC webhook, even with an old webhookUrl set.
+    const installedAppsWithWebhooks = await installedAppsRepository.findWithWebhooksByUserIds(
+        userIds.filter((id) => !agentUserIds.has(id)),
+    );
 
     const appsWithValidWebhooks = installedAppsWithWebhooks.filter(
         app => app.webhookUrl && isValidUrl(app.webhookUrl)

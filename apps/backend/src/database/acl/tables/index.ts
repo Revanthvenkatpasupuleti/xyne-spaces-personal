@@ -57,6 +57,7 @@ export { FormContextMappingsACL } from './form-context-mappings-acl'
 export { FormFieldsACL } from './form-fields-acl'
 export { GlobalFieldsACL } from './global-fields-acl'
 export { FormEntityValuesACL } from './form-entity-values-acl'
+export { FormEntityValueItemsACL } from './form-entity-value-items-acl'
 export { WorkspacesACL } from './workspaces-acl'
 export { InvitationsACL } from './invitations-acl'
 export { DraftMessagesACL, ScheduledMessagesACL, EmailDraftsACL } from './drafts-acl'
@@ -100,10 +101,6 @@ export { SurfaceNudgesACL } from './surface-nudges-acl'
 
 export {
   getAccessibleChannelIds,
-  getAccessibleConversationIds,
-  getAccessibleTicketIds,
-  getAccessibleWorkflowIds,
-  getAccessibleWorkflowExecutionIds,
 } from './channel-access-helper'
 
 export { getUserGroupIds } from './user-group-helper'
@@ -138,4 +135,5 @@ export { TicketStageRequestsACL } from './ticket-stage-requests-acl'
 export { TicketTagMappingsACL } from './ticket-tag-mappings-acl'
 export { TicketUserMailboxACL } from './ticket-user-mailbox-acl'
 export { UnscopedACL } from './unscoped-acl'
+export { ClawUserBindingsACL } from './claw-user-bindings-acl'
 export { OrganizationDomainsACL, OrgLLMServiceAccountCredentialsACL } from './org-scoped-acl'

@@ -1,4 +1,4 @@
-import { PrismaClient, Prisma } from '@prisma/client'
+import { Prisma } from '@prisma/client'
 import { BaseQueryACL, ACLContext } from './base-acl'
 import {
   ActivitiesACL,
@@ -42,6 +42,7 @@ import {
   ExternalStepResponsesACL,
   FormContextMappingsACL,
   FormEntityValuesACL,
+  FormEntityValueItemsACL,
   FormFieldsACL,
   FormsACL,
   GlobalFieldsACL,
@@ -134,6 +135,7 @@ import {
   TicketTagMappingsACL,
   TicketUserMailboxACL,
   UnscopedACL,
+  ClawUserBindingsACL,
 } from './tables'
 import { UserActivityEventsAcl } from './tables/user_activity_acl'
 import {
@@ -141,12 +143,13 @@ import {
   AgentProactivityXorCallsACL,
   AgentProactivityXorQuestionsACL,
 } from './tables/agent-proactivity-decisions-acl'
+import type { Db } from '@/database/db';
 
 export class ACLFactory {
   static getACL(
     modelName: Uncapitalize<Prisma.ModelName>,
     ctx: ACLContext,
-    prisma: PrismaClient,
+    prisma: Db,
   ): BaseQueryACL {
     switch (modelName) {
     case 'activity':
@@ -257,6 +260,8 @@ export class ACLFactory {
       return new FormContextMappingsACL(ctx, prisma)
     case 'formEntityValues':
       return new FormEntityValuesACL(ctx, prisma)
+    case 'formEntityValueItems':
+      return new FormEntityValueItemsACL(ctx, prisma)
     case 'formFields':
       return new FormFieldsACL(ctx, prisma)
     case 'globalField':
@@ -407,6 +412,9 @@ export class ACLFactory {
       return new BaseQueryACL(ctx, prisma)
     case 'auditLog':
       return new BaseQueryACL(ctx, prisma)
+    case 'clawUserBinding':
+      // Person-level (org member), not workspace-scoped: each person sees and binds only their own.
+      return new ClawUserBindingsACL(ctx, prisma)
     case 'auditLogChange':
       return new BaseQueryACL(ctx, prisma)
     case 'activityAlias':

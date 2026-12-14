@@ -1,22 +1,21 @@
-import { Prisma, PrismaClient } from '@prisma/client'
+import { Prisma } from '@prisma/client'
 import { BaseQueryACL, ACLContext } from '../base-acl'
-import { getAccessibleWorkflowIds, isGuestContext } from './channel-access-helper'
+import { guestTicketWhere, isGuestContext } from './channel-access-helper'
+import type { Db } from '@/database/db';
 
 export class WorkflowExecutionsACL extends BaseQueryACL<
   Prisma.WorkflowExecutionWhereInput,
   Prisma.WorkflowExecutionUncheckedCreateInput
 > {
-  constructor(ctx: ACLContext, prisma: PrismaClient) {
+  constructor(ctx: ACLContext, prisma: Db) {
     super(ctx, prisma)
   }
 
   async getWhereClause(): Promise<Prisma.WorkflowExecutionWhereInput> {
     const ctx = this.ctx
     if (isGuestContext(ctx)) {
-      const workflowIds = await getAccessibleWorkflowIds(this.prisma, this.ctx.userId, this.ctx)
-
       return {
-        workflowId: { in: workflowIds },
+        workflow: { ticket: await guestTicketWhere(this.prisma, ctx) },
       }
     }
 

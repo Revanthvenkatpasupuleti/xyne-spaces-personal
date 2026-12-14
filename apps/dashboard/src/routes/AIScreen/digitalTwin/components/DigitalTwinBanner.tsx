@@ -1,5 +1,8 @@
 import { ReactElement } from 'react';
 import { AlertTriangle, Brain, CheckCircle2, Info, Loader2, XCircle } from 'lucide-react';
+import { PauseCircle, PlayCircle } from '@xyne/icons';
+import { Button } from '@/components/ui/Button';
+import { useDigitalTwinBackfillControl } from '@/hooks/useClawDigitalTwin';
 import { Tooltip } from '@/components/ui/Tooltip/Tooltip';
 import { cn } from '@/utils/classNames';
 import type { DigitalTwinStatus } from '@/services/claw/digitalTwinTypes';
@@ -24,10 +27,12 @@ interface DigitalTwinBannerProps {
 export const DigitalTwinBanner = ({
   status,
   loading,
-  backfillStalled = false,
+  backfillStalled: rawStalled = false,
   onEnable,
   onDisable,
 }: DigitalTwinBannerProps): ReactElement => {
+  const pause = useDigitalTwinBackfillControl('pause');
+  const resume = useDigitalTwinBackfillControl('resume');
   if (loading || !status) {
     return (
       <div className='rounded-xl border border-border bg-card p-4'>
@@ -45,8 +50,8 @@ export const DigitalTwinBanner = ({
 
   if (!status.enabled) {
     return (
-      <div className='overflow-hidden rounded-xl border border-status-success/30 bg-card'>
-        <div className='h-0.5 w-full bg-status-success/40' />
+      <div className='overflow-hidden rounded-xl border bg-card'>
+        <div className='h-0.5 w-full' />
         <div className='p-4'>
           <div className='flex items-start gap-2.5'>
             <Brain className='mt-px size-[18px] shrink-0 text-status-success' />
@@ -66,7 +71,7 @@ export const DigitalTwinBanner = ({
             onClick={onEnable}
             data-track-category='Claw Agents'
             data-track-name='Digital Twin enable'
-            className='mt-3.5 flex w-full items-center justify-center gap-2 rounded-lg bg-status-success px-3.5 py-2 text-sm font-semibold text-white transition hover:bg-status-success/90'
+            className='mt-3.5 flex w-full items-center justify-center gap-2 rounded-lg bg-status-success px-3.5 py-2 text-sm font-semibold text-white transition'
           >
             <Brain className='size-4' />
             Enable Digital Twin
@@ -78,6 +83,9 @@ export const DigitalTwinBanner = ({
 
   if (backfillRunning) {
     const entries = Object.values(status.backfillState!);
+    const paused = entries.some(e => !e.complete && !!e.pausedAt);
+    // A paused cursor doesn't move, so the stall detector would otherwise flag it.
+    const backfillStalled = rawStalled && !paused;
     const overallPct = Math.round(
       entries.reduce((sum, e) => {
         if (e.complete) return sum + 100;
@@ -91,7 +99,7 @@ export const DigitalTwinBanner = ({
       <div className='overflow-hidden rounded-xl border border-border bg-card'>
         <style>{`@keyframes dt-slide { 0%{transform:translateX(-130%)} 100%{transform:translateX(400%)} }`}</style>
 
-        {backfillStalled ? (
+        {backfillStalled || paused ? (
           <div className='h-0.5 w-full bg-foreground' />
         ) : (
           <div className='h-0.5 w-full overflow-hidden bg-border'>
@@ -122,13 +130,38 @@ export const DigitalTwinBanner = ({
         )}
 
         <div className='flex items-center gap-2 border-b border-border px-3.5 py-2.5'>
-          {backfillStalled ? (
+          {backfillStalled || paused ? (
             <XCircle className='size-3.5 shrink-0 text-muted-foreground' />
           ) : (
             <Loader2 className='size-3.5 shrink-0 animate-spin text-muted-foreground' />
           )}
-          <span className='text-xs font-medium text-foreground'>Backfilling your history</span>
-          <span className='text-xs tabular-nums text-muted-foreground'>{overallPct}%</span>
+          <span className='text-xs font-medium text-foreground'>
+            {paused ? 'Backfill paused' : 'Backfilling your history'}
+          </span>
+          <span className='text-xs tabular-nums text-muted-foreground'>
+            {paused ? `Paused at ${overallPct}%` : `${overallPct}%`}
+          </span>
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            className='ml-auto'
+            loading={pause.isPending || resume.isPending}
+            onClick={() => (paused || backfillStalled ? resume.mutate() : pause.mutate())}
+            data-track-category='Claw Agents'
+            data-track-name={
+              paused || backfillStalled
+                ? 'Digital Twin resume backfill'
+                : 'Digital Twin pause backfill'
+            }
+          >
+            {paused || backfillStalled ? (
+              <PlayCircle className='size-4' aria-hidden />
+            ) : (
+              <PauseCircle className='size-4' aria-hidden />
+            )}
+            {paused || backfillStalled ? 'Resume' : 'Pause'}
+          </Button>
         </div>
 
         <div
@@ -143,7 +176,7 @@ export const DigitalTwinBanner = ({
             const elapsed = to.getTime() - cursor.getTime();
             const pct =
               total > 0 ? Math.min(100, Math.max(0, Math.round((elapsed / total) * 100))) : 100;
-            const isStuck = backfillStalled && !entry.complete;
+            const isStuck = (backfillStalled || paused) && !entry.complete;
             const fillWidth = entry.complete ? 100 : isStuck ? Math.max(pct, 4) : pct;
             const barOpacity = entry.complete
               ? 'opacity-100'
@@ -155,14 +188,16 @@ export const DigitalTwinBanner = ({
             const badgeLabel = entry.complete
               ? 'Done ✓'
               : isStuck
-                ? 'Stalled'
+                ? paused
+                  ? 'Paused'
+                  : 'Stalled'
                 : pct > 0
                   ? `${pct}%`
                   : 'Queued';
             const badgeCls = entry.complete
               ? 'bg-status-success text-white'
               : isStuck
-                ? 'border border-status-pending/50 bg-status-pending/10 text-status-pending'
+                ? 'border text-status-pending'
                 : pct > 0
                   ? 'bg-foreground/15 text-foreground'
                   : 'bg-border text-muted-foreground';
@@ -200,7 +235,7 @@ export const DigitalTwinBanner = ({
 
   return (
     <div className='overflow-hidden rounded-xl border border-border bg-card'>
-      <div className='h-0.5 w-full bg-status-success/50' />
+      <div className='h-0.5 w-full' />
       <div className='flex items-start gap-2.5 px-4 py-3.5'>
         <CheckCircle2 className='mt-px size-[18px] shrink-0 text-status-success' />
         <div className='min-w-0 flex-1'>

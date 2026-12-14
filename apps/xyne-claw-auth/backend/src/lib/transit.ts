@@ -1,0 +1,96 @@
+/**
+ * Transit: a run's reply encrypted to the user's browser, so claw-auth only relays it
+ * (xyne-claw-encryption docs/transit-keys.md). A run uses it when:
+ *
+ *   1. the browser asks: a frontend that can decrypt sends its transit public key in
+ *      `x-claw-transit-key` (`<keyId>.<base64url P-256 point>`); the chat routes put it on the
+ *      run as `transitKey`;
+ *   2. the run's reply goes to that browser: never for Slack, a Spaces channel or thread,
+ *      WhatsApp or email, which need plain text.
+ *
+ * Then claw-auth passes the key at run start, keeps the data plane's wrapped run key for the
+ * browser (GET /runs/:sessionId/stream-keys), relays encrypted deltas, and stores the answer
+ * and tool cards as markers, which the browser opens with POST /conversations/:id/open.
+ * Every other run is unchanged.
+ */
+import type { Request } from "express";
+import { z } from "zod";
+
+const TRANSIT_KEY_HEADER = "x-claw-transit-key";
+/**
+ * The browser's device signature for this run or history open (`<deviceId>.<payload>.<sig>`,
+ * the data plane's devices.rs checks it). Passed through unread.
+ */
+const DEVICE_SIGNATURE_HEADER = "x-claw-device-signature";
+
+const KeyId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+const Point = z.string().regex(/^[A-Za-z0-9_-]{86,88}$/);
+
+/** A browser's transit key: an id and an uncompressed P-256 point (base64url). */
+export const TransitKey = z.object({ id: KeyId, publicKey: Point });
+export type TransitKey = z.infer<typeof TransitKey>;
+
+export const DeviceSignature = z.string().max(4096).regex(/^[\w-]+\.[\w-]+\.[\w-]+$/);
+
+/** `x-claw-transit-key: <keyId>.<point>`. */
+const TransitKeyHeader = z
+  .string()
+  .transform((s) => s.split("."))
+  .pipe(z.tuple([KeyId, Point]))
+  .transform(([id, publicKey]) => ({ id, publicKey }));
+const DeviceSignatureHeader = z.preprocess((v) => (Array.isArray(v) ? v[0] : v), DeviceSignature);
+
+/** The browser request that started a run, for the data plane's audit lines. */
+export const RunClient = z.object({ ip: z.union([z.ipv4(), z.ipv6()]), userAgent: z.string().max(512).optional() });
+export type RunClient = z.infer<typeof RunClient>;
+
+/**
+ * A click on a card an agent posted: the action chosen and the values the browser sent with it,
+ * unchanged (the device signature names the SHA-256 of their canonical JSON; the data plane
+ * derives it again from these).
+ */
+export const CardClick = z.object({ action: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/), values: z.record(z.string(), z.unknown()) });
+export type CardClick = z.infer<typeof CardClick>;
+
+/**
+ * What the device signature names besides the conversation: the user's text exactly as sent (a
+ * chat turn; the run starts with it unchanged), or the Spaces message the run answers (a thread
+ * or DM message; the data plane builds the instruction from it), with `card` when the run is a
+ * click on that message's card (the data plane builds the instruction from the click).
+ */
+export const RunSigned = z.union([
+  z.object({ task: z.string() }),
+  z.object({ message: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/), card: CardClick.optional() }),
+]);
+export type RunSigned = z.infer<typeof RunSigned>;
+
+/** What the user's browser sent with a chat turn (the chat routes pass it to the run). */
+export const BrowserRun = z.object({ transitKey: TransitKey.optional(), deviceSignature: DeviceSignature.optional(), client: RunClient.optional(), signed: RunSigned.optional() });
+export type BrowserRun = z.infer<typeof BrowserRun>;
+
+/** The browser's key from `x-claw-transit-key`. */
+export function transitKeyFromRequest(req: Request): TransitKey | undefined {
+  return TransitKeyHeader.safeParse(req.headers[TRANSIT_KEY_HEADER]).data;
+}
+
+/** The request's address (behind the trusted proxies) and user agent; undefined when unparseable. */
+export function runClientFromRequest(req: Request): RunClient | undefined {
+  const userAgent = req.headers["user-agent"]?.slice(0, 512);
+  return RunClient.safeParse({ ip: req.ip, ...(userAgent ? { userAgent } : {}) }).data;
+}
+
+function deviceSignatureFromRequest(req: Request): string | undefined {
+  return DeviceSignatureHeader.safeParse(req.headers[DEVICE_SIGNATURE_HEADER]).data;
+}
+
+/**
+ * The browser's key and signature for a chat turn. `transit: false` when the reply is read
+ * somewhere else (a channel), which needs plain text.
+ */
+export function browserRunFromRequest(req: Request, { transit = true }: { transit?: boolean } = {}): BrowserRun {
+  return {
+    ...(transit ? { transitKey: transitKeyFromRequest(req) } : {}),
+    deviceSignature: deviceSignatureFromRequest(req),
+    client: runClientFromRequest(req),
+  };
+}

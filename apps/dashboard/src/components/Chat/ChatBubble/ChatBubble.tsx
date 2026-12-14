@@ -3,7 +3,6 @@ import { useAskAIAvailable } from '../../../contexts/AskAIAvailabilityContext';
 import { useZero } from '../../../hooks/useZero';
 import { useSummaryCache } from '../../../hooks/useSummaryQuery';
 import { MessageBubble } from '../../ui/MessageBubble/MessageBubble';
-import { BotBubble } from '../BotBubble';
 import { LinkPreview } from '../LinkPreview/LinkPreview';
 import { InternalMessagePreview } from '../LinkPreview/InternalMessagePreview';
 import { CallLinkPreview } from '../LinkPreview/CallLinkPreview';
@@ -19,6 +18,8 @@ import {
   type MessageHoverToolbarActions,
 } from '../HoverActionsToolbar/messageHoverActionsRegistry';
 import { useAuthContext } from '../../../providers/AuthProvider';
+import { ClawDeviceApproval } from '../../ClawDeviceApproval/ClawDeviceApproval';
+import { clawApprovalFor, startAfterApproval } from '../../../services/claw/clawAgentApproval';
 import { ChatInput } from '../ChatInput';
 import { usePin } from '../../../hooks/usePin';
 import { useMessageEdit } from '../../../providers/EditProvider';
@@ -33,6 +34,7 @@ import {
   parsePreviewMd,
   isDeskChannelType,
   resolveConversationAnchorType,
+  UserType,
   type ConversationAnchorType,
 } from '@xyne/shared';
 import { mutators } from '../../../zero/mutators';
@@ -90,6 +92,10 @@ import {
   getInitialMessageFromConversation,
   getParentMessageFromConversation,
 } from '../../../utils/conversationMessageHelpers';
+import {
+  isUndecryptableMessage,
+  UNDECRYPTABLE_MESSAGE_TEXT,
+} from '../../../utils/undecryptableMessage';
 import {
   MESSAGE_REMINDER_MENU_OPTIONS,
   REMINDER_TIME_OPTIONS,
@@ -151,7 +157,6 @@ interface ChatBubbleProps {
 export const ChatBubble: React.FC<ChatBubbleProps> = ({
   message,
   channelId,
-  projectId,
   channelScopeType,
   replies: repliesProp,
   showAvatar,
@@ -181,7 +186,6 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
   // Off inside hosts that embed chat for one purpose (the related-context popup).
   const askAIAvailable = useAskAIAvailable();
   const { copyImage } = useClipboard();
-  const [isCreateTicketModalOpen, setIsCreateTicketModalOpen] = useState(false);
   const [isSubTicketModalOpen, setIsSubTicketModalOpen] = useState(false);
   const [isActionsDrawerOpen, setIsActionsDrawerOpen] = useState(false);
   const [isReminderOptionsOpen, setIsReminderOptionsOpen] = useState(false);
@@ -203,9 +207,7 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
   );
   const conversationId = useRouterSelector(snapshot => snapshot.params['conversationId']);
   const { isEditingMessage, requestEdit, stopEditing } = useMessageEdit();
-  // channelHasBoards rides on the context rather than a per-bubble query: it is
-  // constant per channel and this component renders once per message.
-  const { setSkipMarkAsRead, channelHasBoards } = React.useContext(ConversationTabContext);
+  const { setSkipMarkAsRead } = React.useContext(ConversationTabContext);
   const { isMobile } = usePlatform();
   const channel = useChannel(channelId);
   // Get sender info from useUser hook
@@ -363,17 +365,6 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
     }
   };
 
-  const handleCreateTicket = (): void => {
-    setIsCreateTicketModalOpen(true);
-  };
-
-  const handleTicketCreated = (_ticket: unknown): void => {
-    toast.success('Success', {
-      description: 'Ticket created successfully',
-      duration: 3000,
-    });
-  };
-
   const handleCreateSubTicket = (): void => {
     setIsSubTicketModalOpen(true);
   };
@@ -387,7 +378,9 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
     let previewText = '';
     const content = message.content;
 
-    if (content && typeof content === 'string') {
+    if (isUndecryptableMessage(content)) {
+      previewText = UNDECRYPTABLE_MESSAGE_TEXT;
+    } else if (content && typeof content === 'string') {
       const parser = new DOMParser();
       const doc = parser.parseFromString(content, 'text/html');
       const textContent = doc.body.textContent || '';
@@ -426,25 +419,27 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
   };
 
   const handleEditInCanvas = (): void => {
-    try {
-      const sanitizedContent = sanitizeHtmlString(message.content);
-      const blocks = convertHtmlToBlocks(sanitizedContent);
-      // Navigate to new canvas route with state for editing message
-      void navigate('/chat/canvas/new', {
-        state: {
-          mode: 'edit-message',
-          messageId: message.messageId,
-          initialContent: blocks,
-          channelId: channelId,
-        },
-      });
-    } catch {
-      toast.error('Error', {
-        description:
-          'Failed to convert message to canvas format. The message may contain invalid formatting.',
-        duration: 3000,
-      });
-    }
+    void (async (): Promise<void> => {
+      try {
+        const sanitizedContent = sanitizeHtmlString(message.content);
+        const blocks = await convertHtmlToBlocks(sanitizedContent);
+        // Navigate to new canvas route with state for editing message
+        void navigate('/chat/canvas/new', {
+          state: {
+            mode: 'edit-message',
+            messageId: message.messageId,
+            initialContent: blocks,
+            channelId: channelId,
+          },
+        });
+      } catch {
+        toast.error('Error', {
+          description:
+            'Failed to convert message to canvas format. The message may contain invalid formatting.',
+          duration: 3000,
+        });
+      }
+    })();
   };
 
   const handlePinMessage = (): void => {
@@ -472,7 +467,10 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
 
     try {
       const result = zero.mutate(mutators.messages.delete({ messageId: message.messageId }));
-      await result.server;
+      const serverResult = await result.server;
+      if (serverResult.type === 'error') {
+        throw new Error(serverResult.error.message);
+      }
       // Invalidate summary cache when message is deleted
       onMessageChange(message['conversationId'], channelId);
       logger.info(Event.MESSAGE_DELETED, {
@@ -861,18 +859,22 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
     );
   };
 
+  const isUndecryptable = isUndecryptableMessage(message.content);
   const canModifyMessage = user?.id ? isMessageEditable(message, user.id) : false;
   // The slash command artifact wrapper is the persisted rendering contract. Keep deletion available,
   // but do not open this message in the generic editor, which would discard that wrapper.
   const canEditMessage =
-    canModifyMessage && !isSlashCommandArtifactMessage(message.content) && !isSharedEntityMessage;
+    canModifyMessage &&
+    !isUndecryptable &&
+    !isSlashCommandArtifactMessage(message.content) &&
+    !isSharedEntityMessage;
   const canDeleteMessage = canModifyMessage && !hasTicket && !isSharedEntityMessage;
 
   // Check if message has meaningful text content (not just attachments).
   // Memoized: this runs a full DOMParser parse — doing it per render meant
   // every hover re-render re-parsed the message (audit finding #7).
   const hasTextContent = useMemo(() => {
-    if (!message?.content) return false;
+    if (!message?.content || isUndecryptableMessage(message.content)) return false;
 
     // Parse HTML and get text content
     const parser = new DOMParser();
@@ -986,7 +988,7 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
   // registered once per list by MessageHoverToolbar (useMessageHoverShortcuts)
   // and resolve this bubble's handlers via the hover-actions registry below.
   const handleCopyContent = (): void => {
-    if (message?.content) {
+    if (message?.content && !isUndecryptable) {
       copyHtmlToClipboard(message.content)
         .then(() => {
           toast.success('Message content copied to clipboard');
@@ -1036,15 +1038,29 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
         conversationId={messageConversationId}
       />
     ) : null;
+  // A Claw agent's "approval required" reply to this user's message: approve this browser (setting
+  // up a passkey first if they have none) and start it. Only from an agent (Spaces makes AGENT
+  // users only for Claw principals): another app's message can't put a Claw prompt in front of
+  // the user.
+  const clawApproval =
+    sender?.userType === UserType.AGENT ? clawApprovalFor(metadata, user?.id) : undefined;
+  const clawApprovalButton = clawApproval ? (
+    <ClawDeviceApproval
+      label={clawApproval.passkey ? 'Approve and run' : 'Set up passkey and run'}
+      doneText='Approved. The agent is picking up your message.'
+      onApproved={() => startAfterApproval(clawApproval)}
+    />
+  ) : null;
   const textTrailer =
     // Disabled (LLM)
     // afterTextContent !== undefined || messageTags || intentCallCard ? (
-    afterTextContent !== undefined || intentCallCard ? (
+    afterTextContent !== undefined || intentCallCard || clawApprovalButton ? (
       <>
         {afterTextContent}
         {/* Disabled (LLM) */}
         {/* {messageTags} */}
         {intentCallCard}
+        {clawApprovalButton}
       </>
     ) : undefined;
 
@@ -1107,15 +1123,7 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
       ...(!isMessageDeleted && shouldShowCopyButton && { onCopyMessage: handleCopyMessage }),
       ...(!isMessageDeleted && { onEmojiPickerOpenChange: setIsEmojiPickerOpen }),
       isChannelArchived: channel?.isArchived ?? false,
-      ...(context === 'channel' &&
-        !isSystemMessage &&
-        !isMessageDeleted &&
-        !hasTicket &&
-        // No linked boards means nowhere to put a ticket, so don't offer it.
-        channelHasBoards &&
-        channelScopeType === ChannelScopeType.DEFAULT && {
-          onCreateTicket: handleCreateTicket,
-        }),
+      placement: showAvatar === false ? 'continuation' : 'default',
       ...(context === 'thread' &&
         !isMessageDeleted &&
         isTicketThread &&
@@ -1256,7 +1264,7 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
         // `data-hovered` on the [data-message-id] root. Applied at the root so
         // every sub-layout (message, link/canvas previews, reply layout) is
         // covered uniformly and stays in sync with the toolbar.
-        'data-[hovered]:bg-muted/50',
+        'data-hovered:bg-muted/50',
         // Keyboard navigation adds an outline on top of the same tint, so a
         // selected row and a hovered row can be on screen together and stay
         // distinct. The outline is drawn by an ::after overlay rather than a
@@ -1266,11 +1274,11 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
         // row's last child, so it sits above them; z-10 clears descendants
         // that raise themselves, and pointer-events-none keeps clicks and
         // hover actions reaching the message underneath.
-        'data-[keyboard-selected]:bg-muted/50',
-        'data-[keyboard-selected]:after:pointer-events-none data-[keyboard-selected]:after:absolute',
-        'data-[keyboard-selected]:after:inset-0 data-[keyboard-selected]:after:z-10',
-        'data-[keyboard-selected]:after:rounded-sm data-[keyboard-selected]:after:ring-2',
-        'data-[keyboard-selected]:after:ring-inset data-[keyboard-selected]:after:ring-primary',
+        'data-keyboard-selected:bg-muted/50',
+        'data-keyboard-selected:after:pointer-events-none data-keyboard-selected:after:absolute',
+        'data-keyboard-selected:after:inset-0 data-keyboard-selected:after:z-10',
+        'data-keyboard-selected:after:rounded-sm data-keyboard-selected:after:ring-2',
+        'data-keyboard-selected:after:ring-inset data-keyboard-selected:after:ring-primary',
       )}
       style={
         isMobile
@@ -1473,15 +1481,6 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
               onCopyLink={onCopyLink}
               {...(!isMessageDeleted &&
                 shouldShowCopyButton && { onCopyMessage: handleCopyMessage })}
-              {...(context === 'channel' &&
-                !isSystemMessage &&
-                !isMessageDeleted &&
-                !hasTicket &&
-                // No linked boards means nowhere to put a ticket, so don't offer it.
-                channelHasBoards &&
-                channelScopeType === ChannelScopeType.DEFAULT && {
-                  onCreateTicket: handleCreateTicket,
-                })}
               {...((!isSystemMessage || isTicketCreationMessage) &&
                 !isMessageDeleted && {
                   onBookmark: handleToggleBookmark,
@@ -1544,7 +1543,7 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
             previewResult.type !== 'call_preview' &&
               'pl-4 border-l-4 border-l-gray-300 dark:border-l-gray-600',
             message.senderId === user?.id && 'max-[500px]:mb-5',
-            'group-data-[hovered]/bubble:bg-accent/50',
+            'group-data-hovered/bubble:bg-accent/50',
           )}
         >
           {previewResult.type === 'message_preview' ? (
@@ -1570,7 +1569,7 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
           className={cn(
             'pr-3 max-w-full pl-4 ml-14 transition-colors rounded-r border-l-4 border-l-gray-300 dark:border-l-gray-600',
             message.senderId === user?.id && 'max-[500px]:mb-5',
-            'group-data-[hovered]/bubble:bg-accent/50',
+            'group-data-hovered/bubble:bg-accent/50',
           )}
         >
           <CanvasPreview canvasId={canvasId} onClose={() => setShowCanvasPreview(false)} />
@@ -1601,20 +1600,6 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
       )}
 
       {conversation?.callId && context === 'channel' && <CallLayout callId={conversation.callId} />}
-
-      {projectId && conversation && (
-        <BotBubble
-          messageId={message.messageId}
-          messageContent={message.content}
-          channelId={channelId}
-          context={context}
-          conversation={conversation}
-          isModalOpen={isCreateTicketModalOpen}
-          renderTicketCard={false}
-          onModalOpenChange={setIsCreateTicketModalOpen}
-          onTicketCreated={handleTicketCreated}
-        />
-      )}
 
       {/* SubTicket Modal for ticket threads */}
       {conversation && context === 'thread' && isTicketThread && isSubTicketModalOpen && (
@@ -1678,7 +1663,7 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
             <div className='space-y-2'>
               <label
                 htmlFor={customReminderDatePickerId}
-                className='text-sm font-medium text-foreground'
+                className='block text-sm font-medium text-foreground'
               >
                 When
               </label>
@@ -1688,7 +1673,7 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
                 onSelect={setCustomReminderDate}
                 placeholder='Select date'
                 minDate={new Date(new Date().setHours(0, 0, 0, 0))}
-                inputClassName='w-full !h-9'
+                inputClassName='w-full h-9!'
                 showClearButton={false}
               />
             </div>
@@ -1696,7 +1681,7 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
             <div className='space-y-2'>
               <label
                 htmlFor={customReminderTimeSelectId}
-                className='text-sm font-medium text-foreground'
+                className='block text-sm font-medium text-foreground'
               >
                 Time
               </label>
@@ -1751,7 +1736,7 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
             <div className='flex items-center justify-between px-6 pt-6 pb-4 border-b border-border'>
               <h2 className='text-lg font-semibold text-foreground'>Delete message</h2>
               <button
-                className='rounded-sm text-foreground opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus:outline-none focus:ring-2 focus:ring-ring/40 focus:ring-offset-2 disabled:pointer-events-none'
+                className='rounded-sm text-foreground opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus:outline-hidden focus:ring-2 focus:ring-ring/40 focus:ring-offset-2 disabled:pointer-events-none'
                 onClick={() => setShowDeleteConfirm(false)}
                 data-track-category='CHAT_BUBBLE'
                 data-track-name='CLOSE_DELETE_CONFIRM_DIALOG'
@@ -1770,7 +1755,7 @@ export const ChatBubble: React.FC<ChatBubbleProps> = ({
               {/* Message Preview */}
               <div className='bg-muted rounded-md p-3 border border-border'>
                 <div className='flex gap-3'>
-                  <div className='flex-shrink-0'>
+                  <div className='shrink-0'>
                     <Avatar userId={message.senderId} size='md' />
                   </div>
 

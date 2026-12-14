@@ -608,6 +608,7 @@ export const userPreferenceTable = table("user_preferences")
     allowThreadBroadcastMentions: boolean(),
     showThreadTags: boolean(),
     recordingDefaultSummaryTemplateId: string().optional(),
+    meetTranscripts: boolean().optional(),
     globalDesktopNotificationLevel: string().optional(),
     globalMobileNotificationLevel: string().optional(),
     threadReplyNotificationsEnabled: boolean(),
@@ -1512,6 +1513,9 @@ export const emailChannelPreferenceTable = table("email_channel_preferences")
     duplicateScopeConfig: string().optional(),
     slackDeskTriggerMode: string().optional(),
     deskAppIds: string().optional(),
+    callConnectionId: string().optional(),
+    callIsDefault: boolean(),
+    callSettings: json().optional(),
   })
   .primaryKey("channelId");
 
@@ -2356,8 +2360,24 @@ export const formEntityValuesTable = table("form_entity_values")
     version: number().optional(),
     fieldValue: string(),
     actualFieldValue: json().optional(),
+    textValue: string().optional(),
+    textHash: string().optional(),
+    numberValue: number().optional(),
+    dateValue: number().optional(),
+    boolValue: boolean().optional(),
+    plainValue: string().optional(),
     createdAt: number(),
     updatedAt: number(),
+  })
+  .primaryKey("id");
+
+export const formEntityValueItemsTable = table("form_entity_value_items")
+  .columns({
+    workspaceId: string(),
+    id: string(),
+    valueId: string(),
+    item: string(),
+    createdAt: number(),
   })
   .primaryKey("id");
 
@@ -3363,6 +3383,16 @@ export const agentProactivityXorQuestionTable = table("agent_proactivity_xor_que
     probability: number().optional(),
   })
   .primaryKey("id");
+
+export const clawUserBindingTable = table("claw_user_bindings")
+  .columns({
+    clawUserId: string(),
+    orgMemberId: string(),
+    orgId: string(),
+    spacesUserId: string(),
+    createdAt: number(),
+  })
+  .primaryKey("clawUserId");
 
 
 // Define relationships
@@ -5164,6 +5194,22 @@ export const formFieldsTableRelationships = relationships(formFieldsTable, ({ on
   })
 }));
 
+export const formEntityValuesTableRelationships = relationships(formEntityValuesTable, ({ many }) => ({
+  items: many({
+    sourceField: ["id"],
+    destField: ["valueId"],
+    destSchema: formEntityValueItemsTable,
+  })
+}));
+
+export const formEntityValueItemsTableRelationships = relationships(formEntityValueItemsTable, ({ one }) => ({
+  value: one({
+    sourceField: ["valueId"],
+    destField: ["id"],
+    destSchema: formEntityValuesTable,
+  })
+}));
+
 export const collectionTableRelationships = relationships(collectionTable, ({ one, many }) => ({
   parent: one({
     sourceField: ["parentId"],
@@ -5683,6 +5729,7 @@ export const schema = createSchema(
       globalFieldTable,
       formFieldsTable,
       formEntityValuesTable,
+      formEntityValueItemsTable,
       dashboardTable,
       queryTable,
       dashboardQueryMappingTable,
@@ -5747,6 +5794,7 @@ export const schema = createSchema(
       agentProactivityDecisionTable,
       agentProactivityXorCallTable,
       agentProactivityXorQuestionTable,
+      clawUserBindingTable,
     ],
     relationships: [
       agentTableRelationships,
@@ -5843,6 +5891,8 @@ export const schema = createSchema(
       formTableRelationships,
       globalFieldTableRelationships,
       formFieldsTableRelationships,
+      formEntityValuesTableRelationships,
+      formEntityValueItemsTableRelationships,
       collectionTableRelationships,
       collectionItemTableRelationships,
       collectionPermissionTableRelationships,
@@ -6012,6 +6062,7 @@ export type FormContextMapping = Row<typeof schema.tables.forms_context_mapping>
 export type GlobalField = Row<typeof schema.tables.global_fields>;
 export type FormFields = Row<typeof schema.tables.form_fields>;
 export type FormEntityValues = Row<typeof schema.tables.form_entity_values>;
+export type FormEntityValueItems = Row<typeof schema.tables.form_entity_value_items>;
 export type Dashboard = Row<typeof schema.tables.dashboards>;
 export type Query = Row<typeof schema.tables.queries>;
 export type dashboardQueryMapping = Row<typeof schema.tables.dashboard_queries_mapping>;
@@ -6076,3 +6127,4 @@ export type RadarRule = Row<typeof schema.tables.radar_rules>;
 export type AgentProactivityDecision = Row<typeof schema.tables.agent_proactivity_decisions>;
 export type AgentProactivityXorCall = Row<typeof schema.tables.agent_proactivity_xor_calls>;
 export type AgentProactivityXorQuestion = Row<typeof schema.tables.agent_proactivity_xor_questions>;
+export type ClawUserBinding = Row<typeof schema.tables.claw_user_bindings>;

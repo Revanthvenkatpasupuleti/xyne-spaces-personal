@@ -13,12 +13,25 @@ import {
   DeskMetricsResponse,
   DeskMetricsTicketRow,
   TicketPriority,
+  TicketReferenceRelation,
   TicketStatusV2,
   UNCLASSIFIED_AI_CATEGORY,
 } from '@xyne/shared';
 import { logger } from '@/utils/logger';
 import { rawQuery } from './base';
 import type { TableName } from './base';
+import { formEntityValueTextHash } from '@/utils/formEntityValueHash';
+
+/**
+ * Text form of a form_entity_values row's non-text scalar column: option/ticket/doc ids as
+ * stored, numbers and booleans as JSON text, dates as ISO (what the old JSON column held).
+ */
+const scalarFieldValueSql = Prisma.sql`COALESCE(
+  fev."plainValue",
+  fev."numberValue"::text,
+  fev."boolValue"::text,
+  to_char(fev."dateValue", 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+)`;
 
 /** Every table the raw window/aggregate SQL in this file reads, across all metric kinds. */
 const DESK_METRICS_TABLES: TableName[] = [
@@ -29,6 +42,7 @@ const DESK_METRICS_TABLES: TableName[] = [
   'GlobalField',
   'FormFields',
   'FormEntityValues',
+  'TicketReferenceMapping',
 ];
 
 /**
@@ -59,6 +73,7 @@ const STAGE_MOVE = Prisma.sql`(
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_BREAKDOWN_VALUES_PER_FIELD = 25;
+const PRISMA_IN_CHUNK = 1000;
 
 const activeTicketFilter = (assigneeIds: string[] = []): Prisma.Sql => {
   const assigneeCondition =
@@ -108,6 +123,8 @@ interface MetricsContext {
   resolvedPredicate: Prisma.Sql;
   reopenedSql: Prisma.Sql;
   ticketScopeExists: Prisma.Sql;
+  /** Stages a ticket counts as disposed in: any whose default status is not To Do or Started. */
+  disposedStageNames: string[];
 }
 
 export class DeskMetricsRepository {
@@ -188,7 +205,8 @@ export class DeskMetricsRepository {
             AND ta."timestamp" > c.created_at))`;
     };
 
-    const resolvedStageNames = await this.resolvedStageNamesForChannel(channelId);
+    const { resolved: resolvedStageNames, disposed: disposedStageNames } =
+      await this.disposedStageNamesForChannel(channelId);
     const resolvedPredicate = ((): Prisma.Sql => {
       const statusArm = Prisma.sql`(${statusV2Change} AND ta.value->>'newValue' = ${TicketStatusV2.COMPLETED})`;
       if (resolvedStageNames.length === 0) return statusArm;
@@ -236,21 +254,21 @@ export class DeskMetricsRepository {
         const hasValues = kf?.values && kf.values.length > 0;
         const hasTerms = kf?.textTerms && kf.textTerms.length > 0;
         const fieldNameMatch = Prisma.sql`COALESCE(gf."fieldName", ff."fieldName") = ${key}`;
-        const fieldCol = Prisma.sql`COALESCE(fev."actualFieldValue"#>>'{}', NULLIF(fev."fieldValue", ''))`;
         let valueCondition: Prisma.Sql | undefined;
         if (hasTerms) {
-          valueCondition = kf!
-            .textTerms!.map((t) => Prisma.sql`${fieldCol} ILIKE ${'%' + t + '%'}`)
-            .reduce((or, c, i) => (i === 0 ? c : Prisma.sql`${or} OR ${c}`));
+          // Text fields match a whole value, ignoring case and surrounding spaces, through
+          // textHash — the same rule the ticket list filters with.
+          const hashes = [...new Set(kf!.textTerms!.map((term) => formEntityValueTextHash(term)))];
+          valueCondition = Prisma.sql`fev."textHash" IN (${Prisma.join(hashes)})`;
         } else if (hasValues) {
+          const values = kf!.values!;
+          const hashes = [...new Set(values.map((value) => formEntityValueTextHash(value)))];
           valueCondition = Prisma.sql`(
-            ${fieldCol} IN (${Prisma.join(kf!.values!)})
-            OR (
-              jsonb_typeof(fev."actualFieldValue") = 'array'
-              AND jsonb_exists_any(
-                fev."actualFieldValue",
-                ARRAY[${Prisma.join(kf!.values!)}]::text[]
-              )
+            ${scalarFieldValueSql} IN (${Prisma.join(values)})
+            OR fev."textHash" IN (${Prisma.join(hashes)})
+            OR EXISTS (
+              SELECT 1 FROM "public"."form_entity_value_items" fevi
+              WHERE fevi."valueId" = fev.id AND fevi.item IN (${Prisma.join(values)})
             )
           )`;
         }
@@ -392,6 +410,7 @@ export class DeskMetricsRepository {
       resolvedPredicate,
       reopenedSql,
       ticketScopeExists,
+      disposedStageNames,
     };
   }
 
@@ -413,6 +432,7 @@ export class DeskMetricsRepository {
       resolvedPredicate,
       reopenedSql,
       ticketScopeExists,
+      disposedStageNames,
     } = ctx;
 
     const [
@@ -447,6 +467,7 @@ export class DeskMetricsRepository {
           gte,
           lte,
           assigneeIds,
+          disposedStageNames,
           ticketScopeExists
         ),
         this.tagCategoryBreakdown(db, cohortCte),
@@ -498,6 +519,7 @@ export class DeskMetricsRepository {
       resolvedPredicate,
       reopenedSql,
       ticketScopeExists,
+      disposedStageNames,
     } = ctx;
 
     const wanted = new Set(params.metrics);
@@ -556,6 +578,7 @@ export class DeskMetricsRepository {
               gte,
               lte,
               assigneeIds,
+              disposedStageNames,
               ticketScopeExists
             )
           : null,
@@ -695,19 +718,39 @@ export class DeskMetricsRepository {
   }
 
   /**
-   * Text form of a custom field value.
+   * Text form of a custom field value. Text values may be ciphertext here (raw SQL skips the
+   * Prisma decryption), so they are never grouped on or returned; Prisma reads them instead.
    */
   private customFieldValueSql(): Prisma.Sql {
-    return Prisma.sql`(
-      CASE WHEN jsonb_typeof(fev."actualFieldValue") = 'array'
-        THEN (
-          SELECT string_agg(av.value, ', ' ORDER BY av.ord)
-          FROM jsonb_array_elements_text(fev."actualFieldValue")
-            WITH ORDINALITY AS av(value, ord)
-        )
-        ELSE COALESCE(fev."actualFieldValue"#>>'{}', NULLIF(fev."fieldValue", ''))
-      END
+    return Prisma.sql`COALESCE(
+      fev."textValue",
+      ${scalarFieldValueSql},
+      (
+        SELECT string_agg(fevi.item, ', ' ORDER BY fevi."createdAt", fevi.id)
+        FROM "public"."form_entity_value_items" fevi
+        WHERE fevi."valueId" = fev.id
+      )
     )`;
+  }
+
+  /**
+   * Text of the given form_entity_values rows, read through Prisma on the primary, whose client
+   * decrypts it; the replica's does not. A row missing here is left out by the caller, never
+   * replaced by the raw column, which may be ciphertext. A plain query: the caller's request
+   * applies the FormEntityValues ACL.
+   */
+  private async textValuesById(ids: string[]): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    if (ids.length === 0) return out;
+    const db = DatabaseClient.getInstance();
+    for (let i = 0; i < ids.length; i += PRISMA_IN_CHUNK) {
+      const rows = await db.formEntityValues.findMany({
+        where: { id: { in: ids.slice(i, i + PRISMA_IN_CHUNK) } },
+        select: { id: true, textValue: true },
+      });
+      for (const r of rows) if (r.textValue !== null) out.set(r.id, r.textValue);
+    }
+    return out;
   }
 
   /**
@@ -722,7 +765,12 @@ export class DeskMetricsRepository {
         SELECT DISTINCT ON (fev."entityId", COALESCE(gf."fieldName", ff."fieldName"))
           fev."entityId" AS ticket_id,
           COALESCE(gf."fieldName", ff."fieldName") AS field_name,
-          fev."actualFieldValue" AS raw_value,
+          fev.id AS value_id,
+          EXISTS (
+            SELECT 1 FROM "public"."form_entity_value_items" fevi WHERE fevi."valueId" = fev.id
+          ) AS multi_value,
+          fev."textHash" AS text_hash,
+          fev."textValue" IS NOT NULL AS is_text,
           ${this.customFieldValueSql()} AS field_value
         FROM "public"."form_entity_values" fev
         LEFT JOIN "public"."global_fields" gf ON gf.id = fev."fieldId"
@@ -738,6 +786,8 @@ export class DeskMetricsRepository {
    * deduped_cf with array fields expanded element-by-element, so "Issues"
    * yields Cab/Auto/Other rather than one row per literal combination. Shared
    * by discovery and breakdown so their value counts can never disagree.
+   * `value_key` is what equal values share: the hash for text, the value itself otherwise.
+   * `text_value_id` is the row a text value is read from, through Prisma.
    */
   private expandedFieldValuesCte(): Prisma.Sql {
     return Prisma.sql`
@@ -745,16 +795,14 @@ export class DeskMetricsRepository {
         SELECT
           d.ticket_id,
           d.field_name,
-          jsonb_typeof(d.raw_value) = 'array' AS multi_value,
-          CASE WHEN jsonb_typeof(d.raw_value) = 'array' THEN el.value ELSE d.field_value END
-            AS value
+          d.multi_value,
+          CASE WHEN d.multi_value THEN el.item ELSE d.field_value END AS value,
+          CASE WHEN d.multi_value THEN el.item ELSE COALESCE(d.text_hash, d.field_value) END
+            AS value_key,
+          CASE WHEN NOT d.multi_value AND d.is_text THEN d.value_id END AS text_value_id
         FROM deduped_cf d
-        -- Coerce non-arrays to '[]' so the set-returning function is never
-        -- handed a scalar; the LEFT JOIN then yields one NULL row and the CASE
-        -- above falls back to the plain value.
-        LEFT JOIN LATERAL jsonb_array_elements_text(
-          CASE WHEN jsonb_typeof(d.raw_value) = 'array' THEN d.raw_value ELSE '[]'::jsonb END
-        ) AS el(value) ON true
+        LEFT JOIN "public"."form_entity_value_items" el
+          ON d.multi_value AND el."valueId" = d.value_id
       )`;
   }
 
@@ -780,7 +828,7 @@ export class DeskMetricsRepository {
           bool_or(multi_value) AS multi_value,
           COUNT(DISTINCT ticket_id) FILTER (WHERE value IS NOT NULL AND value <> '')::int
             AS tickets_with_value,
-          COUNT(DISTINCT value)::int AS distinct_values
+          COUNT(DISTINCT value_key)::int AS distinct_values
         FROM expanded_cf
         WHERE field_name IS NOT NULL
         GROUP BY field_name
@@ -805,30 +853,41 @@ export class DeskMetricsRepository {
   ): Promise<DeskMetricsCustomFieldBreakdown[]> {
     if (fields.length === 0) return [];
     const rows = await db.$queryRaw<
-      Array<{ field_name: string; multi_value: boolean; value: string; tickets: number }>
+      Array<{
+        field_name: string;
+        multi_value: boolean;
+        value: string;
+        value_key: string;
+        text_value_id: string | null;
+        tickets: number;
+      }>
     >(
       Prisma.sql`
         WITH ${cohortCte},
         ${this.dedupedFieldValuesCte()},
         ${this.expandedFieldValuesCte()}
-        SELECT field_name, multi_value, value, tickets
+        SELECT field_name, multi_value, value, value_key, text_value_id, tickets
         FROM (
-          SELECT field_name, bool_or(multi_value) AS multi_value, value,
+          SELECT field_name, bool_or(multi_value) AS multi_value, MIN(value) AS value, value_key,
+                 MIN(text_value_id) AS text_value_id,
                  COUNT(DISTINCT ticket_id)::int AS tickets,
                  ROW_NUMBER() OVER (
                    PARTITION BY field_name
-                   ORDER BY COUNT(DISTINCT ticket_id) DESC, value ASC
+                   ORDER BY COUNT(DISTINCT ticket_id) DESC, value_key ASC
                  ) AS rn
           FROM expanded_cf
           WHERE field_name IN (${Prisma.join(fields)})
             AND value IS NOT NULL AND value <> ''
-          GROUP BY field_name, value
+          GROUP BY field_name, value_key
         ) ranked
         WHERE rn <= ${MAX_BREAKDOWN_VALUES_PER_FIELD + 1}
-        ORDER BY field_name ASC, tickets DESC, value ASC
+        ORDER BY field_name ASC, rn ASC
       `
     );
 
+    const texts = await this.textValuesById(
+      rows.flatMap(r => (r.text_value_id ? [r.text_value_id] : [])),
+    );
     const byField = new Map<string, DeskMetricsCustomFieldBreakdown>();
     for (const r of rows) {
       const entry: DeskMetricsCustomFieldBreakdown = byField.get(r.field_name) ?? {
@@ -837,7 +896,8 @@ export class DeskMetricsRepository {
         values: [],
       };
       entry.multiValue = entry.multiValue || r.multi_value;
-      entry.values.push({ value: r.value, tickets: r.tickets });
+      const value = r.text_value_id ? texts.get(r.text_value_id) : r.value;
+      if (value !== undefined) entry.values.push({ value, key: r.value_key, tickets: r.tickets });
       byField.set(r.field_name, entry);
     }
     return [...byField.values()].map(entry =>
@@ -851,15 +911,29 @@ export class DeskMetricsRepository {
     );
   }
 
-  private async resolvedStageNamesForChannel(channelId: string): Promise<string[]> {
+  /**
+   * The desk board's stages past To Do and Started. Entering a Completed one resolves a ticket;
+   * sitting in any of them (Paused, Completed or Cancelled) means it is disposed.
+   */
+  private async disposedStageNamesForChannel(
+    channelId: string
+  ): Promise<{ resolved: string[]; disposed: string[] }> {
     const db = this.getDbInstance();
     const boardId = await this.boardIdForChannel(channelId);
-    if (!boardId) return [];
+    if (!boardId) return { resolved: [], disposed: [] };
     const stages = await db.stage.findMany({
-      where: { boardId, defaultTicketStatusV2: TicketStatusV2.COMPLETED },
-      select: { name: true },
+      where: {
+        boardId,
+        defaultTicketStatusV2: { notIn: [TicketStatusV2.TODO, TicketStatusV2.STARTED] },
+      },
+      select: { name: true, defaultTicketStatusV2: true },
     });
-    return stages.map((s) => s.name);
+    return {
+      resolved: stages
+        .filter((s) => s.defaultTicketStatusV2 === TicketStatusV2.COMPLETED)
+        .map((s) => s.name),
+      disposed: stages.map((s) => s.name),
+    };
   }
 
   private async boardIdForChannel(channelId: string): Promise<string | null> {
@@ -934,13 +1008,18 @@ export class DeskMetricsRepository {
             'from', m.from_stage,
             'to', m.to_stage,
             'at', (EXTRACT(EPOCH FROM m.moved_at) * 1000)::bigint,
-            'seconds', EXTRACT(EPOCH FROM (m.moved_at - COALESCE(m.prev_at, c.created_at)))::float
+            'seconds', EXTRACT(EPOCH FROM (m.moved_at - COALESCE(m.prev_at, c.created_at)))::float,
+            'byName', COALESCE(mu."displayName", mu.name),
+            'byAutomation', m.by_automation
           ) ORDER BY m.moved_at, m.id
         ) AS moves
         FROM (
           SELECT ta.id, ta."timestamp" AS moved_at,
             ta.value->>'oldValue' AS from_stage,
             ta.value->>'newValue' AS to_stage,
+            ta."updatedBy" AS by_id,
+            COALESCE(ta.value->>'isAutomation' = 'true' OR ta.value->>'source' = 'AUTOMATION', false)
+              AS by_automation,
             LAG(ta."timestamp") OVER (ORDER BY ta."timestamp", ta.id) AS prev_at
           FROM "public"."ticket_activities" ta
           WHERE ta."ticketId" = c."ticketId"
@@ -949,6 +1028,7 @@ export class DeskMetricsRepository {
             AND ta.value->>'oldValue' IS DISTINCT FROM ta.value->>'newValue'
             AND ta.value->>'source' IS DISTINCT FROM 'STAGE_RECONSTRUCTION'
         ) m
+        LEFT JOIN "public"."users" mu ON mu.id = m.by_id
         -- Setting the first stage is not a move, but it still starts the clock for the next one.
         WHERE NULLIF(m.from_stage, '') IS NOT NULL AND NULLIF(m.to_stage, '') IS NOT NULL
       ) sm ON true`;
@@ -982,32 +1062,34 @@ export class DeskMetricsRepository {
         resolved_by_id: string | null;
         resolved_by_name: string | null;
         resolved_by_automation: boolean | null;
-        stage_moves: Array<{ from: string; to: string; at: number; seconds: number | null }> | null;
+        stage_moves: Array<{
+          from: string;
+          to: string;
+          at: number;
+          seconds: number | null;
+          byName: string | null;
+          byAutomation: boolean;
+        }> | null;
         csat_value: { rating?: string; score?: number | string | null } | null;
         custom_fields: Record<string, string> | null;
+        text_value_ids: Record<string, string> | null;
         ticket_tags: Array<{ tagCategory: string; tag: string }> | null;
+        has_merged_tickets: boolean;
       }>
     >(
       Prisma.sql`
         WITH ${cohortCte},
-        deduped_fev AS (
-          SELECT DISTINCT ON (fev."entityId", COALESCE(gf."fieldName", ff."fieldName"))
-            fev."entityId" AS ticket_id,
-            COALESCE(gf."fieldName", ff."fieldName") AS field_name,
-            ${this.customFieldValueSql()} AS field_value
-          FROM "public"."form_entity_values" fev
-          LEFT JOIN "public"."global_fields" gf ON gf.id = fev."fieldId"
-          LEFT JOIN "public"."form_fields" ff ON ff.id = fev."fieldId"
-          WHERE fev."entityId" IN (SELECT "ticketId" FROM cohort)
-            AND fev."entityType" = 'TICKET'
-          ORDER BY fev."entityId", COALESCE(gf."fieldName", ff."fieldName"), fev."updatedAt" DESC, fev.id DESC
-        ),
+        ${this.dedupedFieldValuesCte()},
         form_vals AS (
           SELECT
             ticket_id,
             jsonb_object_agg(field_name, field_value)
-              FILTER (WHERE field_name IS NOT NULL AND field_value IS NOT NULL) AS custom_fields
-          FROM deduped_fev
+              FILTER (WHERE field_name IS NOT NULL AND field_value IS NOT NULL AND NOT is_text)
+              AS custom_fields,
+            -- Text is read through Prisma by row id, since this column may be ciphertext.
+            jsonb_object_agg(field_name, value_id) FILTER (WHERE field_name IS NOT NULL AND is_text)
+              AS text_value_ids
+          FROM deduped_cf
           GROUP BY ticket_id
         ),
         ticket_tags_agg AS (
@@ -1025,6 +1107,7 @@ export class DeskMetricsRepository {
           c."ticketId" AS ticket_id,
           t."xyneId" AS xyne_id,
           t."channelId" AS channel_id,
+          -- unreadable-raw-sql-ok: t.title is tickets.title (not sealed); ticket_activities rows read are CSAT only
           t.title,
           c.created_at,
           t.priority::text AS priority,
@@ -1043,7 +1126,14 @@ export class DeskMetricsRepository {
             WHERE ta."ticketId" = c."ticketId" AND ta."activityType" = 'CSAT_RECEIVED'
             ORDER BY ta."timestamp" DESC LIMIT 1) AS csat_value,
           fv.custom_fields,
-          tta.tags AS ticket_tags
+          fv.text_value_ids,
+          tta.tags AS ticket_tags,
+          -- Other tickets were merged into this one (a merge archives them, so they are never rows).
+          EXISTS (
+            SELECT 1 FROM "public"."ticket_reference_mappings" trm
+            WHERE trm."targetTicketId" = c."ticketId"
+              AND trm."relationType" = ${TicketReferenceRelation.MERGED_INTO}
+          ) AS has_merged_tickets
         FROM cohort c
         JOIN "public"."tickets" t ON t.id = c."ticketId"
         LEFT JOIN "public"."users" u ON u.id = t."assignedTo"
@@ -1056,6 +1146,15 @@ export class DeskMetricsRepository {
         ORDER BY c.created_at DESC${limitSql}
       `
     );
+    const texts = await this.textValuesById(rows.flatMap(r => Object.values(r.text_value_ids ?? {})));
+    const customFieldsOf = (r: (typeof rows)[number]): Record<string, string> | null => {
+      const fields: Record<string, string> = { ...r.custom_fields };
+      for (const [name, id] of Object.entries(r.text_value_ids ?? {})) {
+        const text = texts.get(id);
+        if (text !== undefined) fields[name] = text;
+      }
+      return Object.keys(fields).length > 0 ? fields : null;
+    };
     return rows.map((r) => {
       const rawScore = r.csat_value?.score;
       const score = typeof rawScore === 'string' ? Number(rawScore) : rawScore;
@@ -1088,11 +1187,14 @@ export class DeskMetricsRepository {
             to: move.to,
             at: move.at,
             seconds: move.seconds !== null && move.seconds >= 0 ? move.seconds : null,
+            // Automations log their creator as the actor, so credit the automation instead.
+            by: move.byAutomation ? 'Automation' : move.byName,
           })) ?? null,
         csatScore: typeof score === 'number' && Number.isFinite(score) ? score : null,
         csatRating: r.csat_value?.rating ?? null,
-        customFields: r.custom_fields ?? null,
+        customFields: customFieldsOf(r),
         tags: r.ticket_tags ?? null,
+        hasMergedTickets: r.has_merged_tickets === true,
       };
     });
   }
@@ -1151,6 +1253,7 @@ export class DeskMetricsRepository {
     gte: Date,
     lte: Date,
     assigneeIds: string[],
+    disposedStageNames: string[],
     customFieldExists: Prisma.Sql = Prisma.sql``
   ): Promise<DeskMetricsAgentRow[]> {
     const replyActorFilter =
@@ -1252,12 +1355,18 @@ export class DeskMetricsRepository {
     ]);
 
     const UNASSIGNED = '__unassigned__';
+    const disposedStages = new Set(disposedStageNames);
     const stageCountsByAgent = new Map<string, Array<{ stageName: string; count: number }>>();
+    // Tickets now in a Paused/Completed/Cancelled stage, however they got there (bot-created closed too).
+    const disposedByAgent = new Map<string, number>();
     for (const row of stageRows) {
       const key = row.assignee_id ?? UNASSIGNED;
       const counts = stageCountsByAgent.get(key) ?? [];
       counts.push({ stageName: row.stage_name, count: row.count });
       stageCountsByAgent.set(key, counts);
+      if (disposedStages.has(row.stage_name)) {
+        disposedByAgent.set(key, (disposedByAgent.get(key) ?? 0) + row.count);
+      }
     }
     for (const counts of stageCountsByAgent.values()) {
       counts.sort((a, b) => b.count - a.count || a.stageName.localeCompare(b.stageName));
@@ -1271,6 +1380,7 @@ export class DeskMetricsRepository {
         assigneeName: r.assignee_name,
         assigned: r.assigned,
         stageCounts: stageCountsByAgent.get(key) ?? [],
+        disposed: disposedByAgent.get(key) ?? 0,
         responded: r.responded,
         resolved: r.resolved,
         reopened: r.reopened,
@@ -1294,6 +1404,7 @@ export class DeskMetricsRepository {
         assigneeName: r.user_name,
         assigned: 0,
         stageCounts: [],
+        disposed: 0,
         responded: 0,
         resolved: 0,
         reopened: 0,

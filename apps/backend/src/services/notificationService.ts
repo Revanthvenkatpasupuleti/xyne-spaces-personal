@@ -1,5 +1,4 @@
 import { logger } from '@/utils/logger';
-import { getWorkspaceNotificationCountsQuery } from '@/bypassAcl/notificationServices';
 import { repositories } from '@/database/repositories';
 import { websocketService } from './websocketService';
 import { notificationService as realTimeNotificationService } from '@/notification-service';
@@ -10,9 +9,8 @@ import { resolveSdlcNavTarget } from '@/sdlc/sdlcNavTarget';
 import { resolveWorkspaceIdFromModel } from '@/database/tenant/workspace-utils';
 import * as notificationFilterService from './notificationFilterService';
 import type { PrefetchedFilterData } from './notificationFilterService';
-import { buildInitialMessageMd,
+import {
   isDeskChannelType,
-  type InitialMessageSummary,
   ChannelScopeType,
   NotificationDeliveryMethod,
   NotificationType, ActivityClassification, TicketStatusV2 } from '@xyne/shared';
@@ -20,6 +18,9 @@ import { activityService } from '@/services/activity/activityService';
 import { config as appConfig } from '@/config/env';
 
 const prisma = DatabaseClient.getInstance();
+
+// Notification payloads no longer embed the conversation (its initial_message_md and attachment
+// names are sealed, and notification rows must not hold sealed text); the client loads it on open.
 
 function buildTicketActionUrl(
   ticket: {
@@ -40,74 +41,6 @@ function buildTicketActionUrl(
   }
 
   return `/${ticket.workspaceId}/chat/dir/${ticket.channelId}?tab=tickets&ticketId=${ticketId}&conversationId=${ticket.conversationId}`;
-}
-
-/**
- * Fetches conversation data for embedding in notification payloads.
- * Builds initial_message_md inline since MessageMetadataService hasn't run yet.
- * This allows the client to cache the conversation on notification receipt,
- * eliminating the loader when navigating to the channel.
- */
-async function fetchConversationForNotification(conversationId: string) {
-  try {
-    const conversation = await prisma.conversation.findUnique({
-      where: { conversationId },
-    });
-    if (!conversation) return undefined;
-
-    // Build initial_message_md from the message since MessageMetadataService
-    // hasn't run yet at notification time
-    let initialMessageMd: string | null = null;
-    if (conversation.initialMessageId) {
-      const message = await prisma.message.findUnique({
-        where: { messageId: conversation.initialMessageId },
-      });
-      if (message) {
-        initialMessageMd = buildInitialMessageMd({
-          ...message,
-          msgType: message.msgType as InitialMessageSummary['msgType'],
-          createdAt: message.createdAt.getTime(),
-        });
-      }
-    }
-
-    // Fetch attachments via initialMessageId → message_attachments.entityId
-    // (matches Zero schema relationship: conversations.initialMessageId → message_attachments.entityId)
-    const attachments = conversation.initialMessageId
-      ? await prisma.messageAttachment.findMany({
-          where: { entityId: conversation.initialMessageId },
-        })
-      : [];
-
-    return {
-      conversationId: conversation.conversationId,
-      channelId: conversation.channelId,
-      createdBy: conversation.createdBy,
-      initialMessageId: conversation.initialMessageId,
-      parentMessageId: conversation.parentMessageId,
-      lastActivityAt: conversation.lastActivityAt.getTime(),
-      replyCount: conversation.replyCount,
-      pinned: conversation.pinned,
-      ticketId: conversation.ticketId,
-      callId: conversation.callId,
-      createdAt: conversation.createdAt.getTime(),
-      initial_message_md: initialMessageMd,
-      initialMessageAttachments: attachments.map(a => ({
-        id: a.id,
-        entityId: a.entityId,
-        entityType: a.entityType,
-        originalFilename: a.originalFilename,
-        url: a.url,
-        size: a.size,
-        mimetype: a.mimetype,
-        createdAt: a.createdAt.getTime(),
-      })),
-      initialMessageNudgeCounts: [],
-    };
-  } catch (error) {
-    logger.warn('[NOTIFICATION] Failed to fetch conversation for notification payload', { conversationId, error });
-    return undefined;
-  }
 }
 
 interface BrowserSubscription {
@@ -472,8 +405,6 @@ class NotificationService {
       channelId,
     });
 
-    const conversationData = await fetchConversationForNotification(conversationId);
-
     const notificationData = {
       title: `New message in #${channelName}`,
       message: `${cleanContent.substring(0, 100)}${cleanContent.length > 100 ? '...' : ''}`,
@@ -490,7 +421,6 @@ class NotificationService {
         senderPicture,
         channelTitle: channelName,
         messageType: 'channel_message',
-        conversation: conversationData,
       },
     };
 
@@ -595,8 +525,6 @@ class NotificationService {
       ? `${mentionRouteBase}/${conversationId}#origin=${conversationId}&messageId=${messageId}`
       : `${mentionRouteBase}#origin=${conversationId}&messageId=${messageId}`;
 
-    const conversationData = await fetchConversationForNotification(conversationId);
-
     const notificationData = {
       title,
       message: `${cleanContent.substring(0, 100)}${cleanContent.length > 100 ? '...' : ''}`,
@@ -613,7 +541,6 @@ class NotificationService {
         senderPicture,
         channelTitle: channelName,
         mentionType,
-        conversation: conversationData,
       },
     };
 
@@ -696,8 +623,6 @@ class NotificationService {
       ? `/${workspaceId}/chat/dir/${channelId}/${conversationId}#origin=${conversationId}&messageId=${messageId}`
       : `/${workspaceId}/chat/dir/${channelId}#origin=${conversationId}&messageId=${messageId}`;
 
-    const conversationData = await fetchConversationForNotification(conversationId);
-
     const buildNotificationData = (userId: string) => ({
       title: `Matched a keyword in #${channelName}`,
       message: `${cleanContent.substring(0, 100)}${cleanContent.length > 100 ? '...' : ''}`,
@@ -715,7 +640,6 @@ class NotificationService {
         channelTitle: channelName,
         keywordMatch: true,
         matchedKeywords: matchedKeywordsByUser.get(userId) ?? [],
-        conversation: conversationData,
       },
     });
 
@@ -1135,8 +1059,6 @@ class NotificationService {
       channelId,
     });
 
-    const conversationData = await fetchConversationForNotification(conversationId);
-
     const notificationData = {
       title: isDMChannel ? `New reply from ${senderName}` : `New reply in #${channelName}`,
       message: `${cleanContent.substring(0, 100)}${cleanContent.length > 100 ? '...' : ''}`,
@@ -1153,7 +1075,6 @@ class NotificationService {
         senderPicture,
         channelTitle: channelName,
         messageType: 'thread_reply',
-        conversation: conversationData,
       },
     };
 
@@ -1234,8 +1155,6 @@ class NotificationService {
       channelId,
     });
 
-    const conversationData = await fetchConversationForNotification(conversationId);
-
     const notificationData = {
       title: scopeType === 'DM' ? `${senderName}` : (channelName ? `${channelName}` : `New Message from ${senderName}`),
       message: cleanContent.substring(0, 100) + (cleanContent.length > 100 ? '...' : ''),
@@ -1252,7 +1171,6 @@ class NotificationService {
         conversationId,
         messageId,
         scopeType,
-        conversation: conversationData,
       },
     };
 
@@ -1438,16 +1356,6 @@ class NotificationService {
 
   async getUnreadCount(userId: string): Promise<number> {
     return repositories.notifications.countByUserId(userId, 'UNREAD');
-  }
-
-  async getWorkspaceNotificationCounts(memberId: string): Promise<
-    Array<{
-      workspaceId: string;
-      userId: string;
-      count: number;
-    }>
-  > {
-    return getWorkspaceNotificationCountsQuery(memberId);
   }
 
   async getUserPreferences(userId: string): Promise<UserPreferences> {

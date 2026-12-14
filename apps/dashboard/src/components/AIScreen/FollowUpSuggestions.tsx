@@ -9,6 +9,8 @@ interface FollowUpSuggestionsProps {
   messageId: string;
   trackContext?: Record<string, unknown> | undefined;
   className?: string;
+  /** The list's heading; "Follow up" under an answer. */
+  title?: string;
 }
 
 /**
@@ -25,10 +27,11 @@ export function FollowUpSuggestions({
   messageId,
   trackContext,
   className,
+  title = 'Follow up',
 }: FollowUpSuggestionsProps): ReactElement {
   return (
     <div className={cn('mt-3', className)} data-testid='ask-ai-follow-ups'>
-      <p className='mb-1 px-1 text-xs font-medium text-muted-foreground'>Follow up</p>
+      <p className='mb-1 px-1 text-xs font-medium text-muted-foreground'>{title}</p>
       <ul className='flex flex-col'>
         {suggestions.map((suggestion, index) => (
           <li
@@ -39,7 +42,7 @@ export function FollowUpSuggestions({
             <button
               type='button'
               onClick={() => onSelect(suggestion)}
-              className='group/follow-up flex w-full items-start gap-2 rounded-md px-1 py-2 text-left text-sm leading-5 text-foreground/80 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:bg-accent/60 focus-visible:outline-none'
+              className='group/follow-up flex w-full items-start gap-2 rounded-md px-1 py-2 text-left text-sm leading-5 text-foreground/80 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:bg-accent/60 focus-visible:outline-hidden'
               data-track-category='AskAI'
               data-track-name='FollowUpSuggestion'
               data-track-metadata={JSON.stringify({

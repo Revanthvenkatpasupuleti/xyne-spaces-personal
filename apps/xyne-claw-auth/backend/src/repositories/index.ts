@@ -18,7 +18,7 @@ export type {
   ChatProjectKnowledgeType,
 } from "./chatProjectKnowledgeRepository.js";
 export { chatAttachmentRepository } from "./chatAttachmentRepository.js";
-export { designSystemRepository, DESIGN_SYSTEM_SOURCES, isDesignSystemSource } from "./designSystemRepository.js";
+export { designSystemRepository, DESIGN_SYSTEM_SOURCES } from "./designSystemRepository.js";
 export type { DesignSystemSource, DesignSystemOrigin, ResolvedDesignSystem, DesignSystemInput, DesignSystemUpdate } from "./designSystemRepository.js";
 export { agentRunRepository } from "./agentRunRepository.js";
 export { agentChainWorkflowRepository } from "./agentChainWorkflowRepository.js";
@@ -28,7 +28,6 @@ export { generatedContentRepository, DAILY_BRIEF_KIND } from "./generatedContent
 export { userProviderCredentialsRepository } from "./userProviderCredentialsRepository.js";
 export { agentProviderCredentialsRepository } from "./agentProviderCredentialsRepository.js";
 export { sharedProviderCredentialRepository } from "./sharedProviderCredentialRepository.js";
-export { userSubagentConfigRepository } from "./userSubagentConfigRepository.js";
 export { localHarnessRepository } from "./localHarnessRepository.js";
 export { localHarnessSessionRepository } from "./localHarnessSessionRepository.js";
 export { userRepository } from "./userRepository.js";

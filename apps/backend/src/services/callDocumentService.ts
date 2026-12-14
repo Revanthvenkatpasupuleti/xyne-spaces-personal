@@ -8,22 +8,31 @@ import { createPRDCanvasTx } from '@/bypassAcl/transactions/callDocumentService'
 
 import { v4 as uuidv4 } from 'uuid';
 import { DatabaseClient } from '@/database/client';
-import { withWorkspaceScope } from '@/database/tenant/context';
+import { updateDetailedSummaryMessage } from '@/bypassAcl/workspace/callServices';
 import { repositories } from '@/database/repositories';
 import { unifiedBotUserService } from '@/bots/unified/services/unified-bot-user-service.js';
 import {
-  
   DEFAULT_SUMMARY_FIELDS,
   MessageType,
-  
-  
   SUMMARY_MAX_INPUT_CHARS,
   UserType,
 } from '@xyne/shared';
+import { promptTextTemplate, joinTextTemplate, type ComposeInputs } from '@xyne/spec';
+import { UnreadableString, derive } from '@xyne/spec';
+import { readRowFacts } from '@/database/readFacts';
+import type { SealedText } from '@/services/encryption/egress';
+import { composeSafe } from '@/services/encryption/sealedBuilder';
+import { config } from '@/config/env';
+import type { CanvasBlobEnvelope, SealedCanvasReply, SealedMarkedItem } from '@/services/encryption';
 import { logger } from '@/utils/logger';
+import { sanitizeForLog } from '@/middleware/decryptionMiddleware';
 import { formatToISTLocaleString } from '@/utils/dateUtils';
-import type { Call, Prisma, SummaryTemplate } from '@prisma/client';
+import type { Prisma, SummaryTemplate } from '@prisma/client';
+import { canvasContentRev, isCanvasContentKeyed } from '@xyne/shared/zero/mutators';
+import { isCanvasRevConflict, writeCanvasEdit } from '@/bypassAcl/ysweetServices';
+import { canvasRefToken, newCanvasRefNonce } from '@/utils/canvasRef';
 import { withServerEditor } from '@/utils/serverBlockNoteEditor';
+import { ysweetUpdateDoc } from '@/utils/ysweetUtils';
 import { getCanvasUrl, findExistingDetailedSummaryCanvas } from '@/services/canvasService';
 import { logDetailedSummaryFailed } from '@/services/detailedSummaryFailureLog';
 import { CanvasSideEffectHandler } from '@/zero/side-effects/tables/canvas-handler';
@@ -36,9 +45,9 @@ import type {
   BlockNoteInlineContent,
 } from '@/types/blockNoteTypes';
 import {
+  MAX_MEETING_TITLE_CHARS,
   buildSummaryTemplateSelectionPrompt,
   formatSummaryTemplateSections,
-  parseSelectedSummaryTemplate,
   pickSummaryTemplateWithXor,
   type SummaryTemplateCandidate,
 } from './summaryTemplateSelection';
@@ -52,9 +61,11 @@ import {
 import {
   extractMarkedItemsFromRecordingSummary,
   mergeRecordingSummaryMarkedItems,
+  normalizeDetailedSummaryMarkdown,
   stripRecordingSummaryMarkedItemAnnotations,
+  type CallSummaryInputs,
   type RecordingSummaryMarkedItem,
-} from './recordingSummaryMarkedItems';
+} from '@xyne/transform';
 import { summaryTemplateService } from './summaryTemplateService';
 import { callNotesCanvasService } from './callNotesCanvasService';
 import { isRecording } from '@/utils/callTypeUtils';
@@ -73,6 +84,8 @@ interface PRDDocument {
 }
 
 // Participant information for mentions
+import type { DbCall } from '@/database/db';
+
 interface ParticipantInfo {
   userId: string;
   username: string;
@@ -85,9 +98,84 @@ interface CanvasSideEffectContext {
   workspaceId: string;
 }
 
-import { executeStreamingLlmRequest, type SummaryModelType } from './callLlmRetry';
-import { initializeYSweetDoc, syncToYSweet } from '@/utils/ysweetUtils.js';
+import {
+  expandCitations,
+  MAX_CITATION_SNIPPET,
+  numberTranscriptSegments,
+  type CitationContext,
+  type CitationSegment,
+  type SealedSummaryInput,
+} from './callSummaryCitations';
+import {
+  executeLlmFacts,
+  executeStreamingLlmRequest,
+  sealedTranscriptNumberedPlaceholder,
+  sealedTranscriptPlaceholder,
+  type SummaryModelType,
+  type SummaryReplyCanvas,
+} from './callLlmRetry';
+import { isGatewayLlmEnabled } from '@/services/callAi/gatewayLlm';
+import { createCanvasContentKey, keyNewCanvas, withCanvasWriteLock, writeCanvasContent } from '@/utils/canvasContentWriter.js';
 import { updateCallMessageMetadataTx } from '@/bypassAcl/transactions/callDocumentService';
+
+/** A call title: the stored one is sealed; one generated this run is plain text. */
+type CallTitle = UnreadableString | string | null;
+
+type JoinParts = ComposeInputs<typeof joinTextTemplate>['parts'];
+
+/** New text composed from plain parts and sealed values (never `unchanged`: no current value). */
+async function composeNew(parts: JoinParts, workspaceId: string): Promise<UnreadableString> {
+  const result = await composeSafe({ template: joinTextTemplate, inputs: { parts } }, { workspaceId });
+  if (result.unchanged) throw new Error('compose returned unchanged without a current value');
+  return result.value;
+}
+
+/** A sealed value made ready for a prompt (promptText): trimmed, cleaned, cut. */
+async function promptText(
+  text: UnreadableString,
+  workspaceId: string,
+  options: { trim?: boolean; stripControl?: boolean; maxLength?: number; ellipsis?: boolean },
+): Promise<UnreadableString> {
+  const result = await composeSafe({ template: promptTextTemplate, inputs: { text, ...options } }, { workspaceId });
+  if (result.unchanged) throw new Error('compose returned unchanged without a current value');
+  return result.value;
+}
+
+/**
+ * The stored (sealed) call title for the template-selection prompt: trimmed and cut as that
+ * prompt cuts a title, or null when it has no text (a fact), as an empty title was before.
+ */
+async function meetingTitleForPrompt(
+  title: UnreadableString | null,
+  workspaceId: string,
+): Promise<UnreadableString | null> {
+  if (!title) return null;
+  const facts = await readRowFacts('Call', { title }, { title: { textIsEmpty: derive.textIsEmpty } }, workspaceId);
+  if (facts.title?.textIsEmpty !== false) return null;
+  return promptText(title, workspaceId, { trim: true, maxLength: MAX_MEETING_TITLE_CHARS, ellipsis: true });
+}
+
+/** `template` with each {key} replaced; a sealed value stays apart (the prompt is SealedText). */
+function renderSealedPromptTemplate(
+  template: string,
+  values: Record<string, string | UnreadableString>,
+): SealedText {
+  const parts: (string | UnreadableString)[] = [];
+  let last = 0;
+  for (const match of template.matchAll(/\{([a-zA-Z0-9_]+)\}/g)) {
+    if (!(match[1] in values)) continue;
+    parts.push(template.slice(last, match.index), values[match[1]]);
+    last = (match.index ?? 0) + match[0].length;
+  }
+  parts.push(template.slice(last));
+  return parts.filter((part) => part !== '');
+}
+
+/** The workspace a canvas belongs to, for composing its sealed title. */
+async function canvasWorkspaceId(canvasId: string): Promise<string | undefined> {
+  const canvas = await DatabaseClient.getInstance().canvas.findUnique({ where: { id: canvasId }, select: { workspaceId: true } });
+  return canvas?.workspaceId ?? undefined;
+}
 
 export interface RecordingSummaryTemplateSelection<T extends SummaryTemplateCandidate = SummaryTemplate> {
   template: T | null;
@@ -112,33 +200,6 @@ function sanitizeInput(input: string | null): string {
   return sanitized.length > maxLength ? sanitized.substring(0, maxLength) : sanitized;
 }
 
-/**
- * Some legacy custom-template prompts cause the model to copy the template
- * prompt-generation response shape and return { "systemPrompt": "..." }.
- * Accept that response defensively, but keep ordinary Markdown untouched.
- */
-function normalizeDetailedSummaryMarkdown(content: string): string {
-  const trimmed = content.trim();
-  const fencedJson = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i)?.[1];
-  const candidate = fencedJson ?? trimmed;
-
-  try {
-    const parsed: unknown = JSON.parse(candidate);
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      !Array.isArray(parsed) &&
-      typeof (parsed as Record<string, unknown>).systemPrompt === 'string'
-    ) {
-      return ((parsed as Record<string, unknown>).systemPrompt as string).trim();
-    }
-  } catch {
-    // Normal Markdown is not JSON and should pass through unchanged.
-  }
-
-  return content;
-}
-
 function renderPromptTemplate(template: string, values: Record<string, string>): string {
   const replacements = new Map(Object.entries(values));
   return template.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, key: string) =>
@@ -146,164 +207,17 @@ function renderPromptTemplate(template: string, values: Record<string, string>):
   );
 }
 
-// ── Call-summary citations ───────────────────────────────────────────────────
-// Mirrors xyne-claw's `clf-` pattern: the summariser LLM emits a compact inline
-// token `[clf-<n>]` after a claim (never a link), where <n> is the transcript
-// SEGMENT number shown in the numbered transcript we feed it. Each token is
-// mapped to a self-contained BlockNote `citation` inline node whose props carry
-// the segment's metadata, so a citation survives canvas regeneration and the
-// frontend chip can open the transcript at that moment.
-const CITATION_TOKEN_RE = /\[clf-(\d+)\]/g;
-const MAX_CITATION_SNIPPET = 300;
 export const INITIAL_DETAILED_SUMMARY_CANVAS_VERSION = 1;
+/** A generated `calls.markedItems` entry: plaintext text (legacy canvas) or sealed. */
+export type SummaryMarkedItem = RecordingSummaryMarkedItem | SealedMarkedItem;
 
-export interface CitationSegment {
-  n: number;
-  timestamp: string; // "MM:SS" or "HH:MM:SS"
-  speaker: string;
-  speakerId?: string; // resolved participant userId (best-effort) → real avatar on the chip
-  text: string;
-}
-export interface CitationContext {
-  callId: string;
-  segments: Map<number, CitationSegment>;
-}
-
-// A single formatted transcript line: "[MM:SS] Speaker: text".
-const TRANSCRIPT_LINE_RE = /^\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*(.+?):\s*([\s\S]*)$/;
-
-/**
- * Parse a formatted transcript ("[MM:SS] Speaker: text" lines) into numbered
- * segments AND produce a copy with each line prefixed by its segment number
- * (`[12] [03:24] Alice: …`) for the LLM to cite. Deterministic, so numbering for
- * the prompt and building the citation map from the SAME transcript string always
- * agree on segment ids. Non-matching lines pass through and are not numbered.
- */
-export function numberTranscriptSegments(formatted: string): { numbered: string; segments: CitationSegment[] } {
-  const numberedLines: string[] = [];
-  const segments: CitationSegment[] = [];
-  let n = 0;
-  for (const rawLine of formatted.split('\n')) {
-    const m = rawLine.trimEnd().match(TRANSCRIPT_LINE_RE);
-    if (!m) {
-      numberedLines.push(rawLine);
-      continue;
-    }
-    n += 1;
-    const [, timestamp, speaker, text] = m;
-    segments.push({ n, timestamp, speaker: speaker.trim(), text: text.trim() });
-    numberedLines.push(`[${n}] [${timestamp}] ${speaker}: ${text}`);
-  }
-  return { numbered: numberedLines.join('\n'), segments };
-}
-
-/**
- * Build one BlockNote `citation` inline node from one-or-more consecutive
- * segments. Top-level props mirror the FIRST segment (single-chip render + the
- * modal-open default + the server-spec textContent); the full run is carried as
- * a JSON `segments` array so the frontend can render a grouped "cluster" chip.
- */
-function buildCitationNode(callId: string, segs: CitationSegment[]): BlockNoteInlineContent {
-  const first = segs[0]!;
-  return {
-    type: 'citation',
-    props: {
-      callId,
-      segment: String(first.n),
-      timestamp: first.timestamp,
-      speaker: first.speaker,
-      speakerId: first.speakerId ?? '',
-      snippet: first.text.slice(0, MAX_CITATION_SNIPPET),
-      segments: JSON.stringify(
-        segs.map(s => ({
-          n: s.n,
-          timestamp: s.timestamp,
-          speaker: s.speaker,
-          speakerId: s.speakerId ?? '',
-          snippet: s.text.slice(0, MAX_CITATION_SNIPPET),
-        })),
-      ),
-    },
-  };
-}
-
-/**
- * Expand `[clf-<n>]` tokens in a text run into BlockNote `citation` inline nodes.
- * - a RUN of tokens separated only by whitespace → ONE grouped citation node
- * - known segment  → included in the group's metadata
- * - unknown segment / no context → dropped (never leaks as literal text); a group
- *   whose tokens are ALL unknown collapses to nothing
- * Returns the input as a single text node when there is nothing to expand, so
- * callers can splice the result unconditionally.
- */
-function expandCitations(
-  text: string,
-  styles: { bold?: boolean; italic?: boolean; code?: boolean },
-  citationCtx?: CitationContext,
-): BlockNoteInlineContent[] {
-  if (!text) return [];
-  if (text.indexOf('[clf-') === -1) return [{ type: 'text', text, styles }];
-
-  const out: BlockNoteInlineContent[] = [];
-  const re = new RegExp(CITATION_TOKEN_RE.source, 'g');
-  const matches: Array<{ index: number; end: number; n: number }> = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    matches.push({ index: m.index, end: m.index + m[0].length, n: Number(m[1]) });
-  }
-
-  let last = 0;
-  let i = 0;
-  while (i < matches.length) {
-    // Coalesce consecutive tokens separated ONLY by whitespace into one group.
-    let j = i;
-    while (j + 1 < matches.length && /^\s*$/.test(text.slice(matches[j]!.end, matches[j + 1]!.index))) {
-      j += 1;
-    }
-    const groupStart = matches[i]!.index;
-    const groupEnd = matches[j]!.end;
-    let pre = text.slice(last, groupStart);
-
-    const segs: CitationSegment[] = [];
-    for (let k = i; k <= j; k++) {
-      const seg = citationCtx?.segments.get(matches[k]!.n);
-      if (seg) segs.push(seg);
-    }
-
-    if (segs.length > 0) {
-      // Chip hugs the preceding word (drop the space before), KEEP the space after.
-      if (pre.endsWith(' ')) pre = pre.slice(0, -1);
-      if (pre) out.push({ type: 'text', text: pre, styles });
-      out.push(buildCitationNode(citationCtx!.callId, segs));
-      last = groupEnd;
-    } else {
-      // Whole group unknown → strip the token(s) and NORMALIZE the surrounding
-      // whitespace so no stray leading / doubled / pre-punctuation space is left
-      // (mirrors the resolved branch, which drops the space before the chip):
-      //   "in Q4 [clf-x]."  → "in Q4."      (drop space before punctuation)
-      //   "foo [clf-x] bar" → "foo bar"     (collapse the doubled space)
-      //   "[clf-x] bar"     → "bar"         (drop the leading space at run start)
-      if (pre.endsWith(' ')) {
-        pre = pre.slice(0, -1); // drop the space before the removed token; keep what follows
-        last = groupEnd;
-      } else if (text[groupEnd] === ' ') {
-        last = groupEnd + 1; // run start / after punctuation: drop the space AFTER instead
-      } else {
-        last = groupEnd;
-      }
-      if (pre) out.push({ type: 'text', text: pre, styles });
-    }
-    i = j + 1;
-  }
-
-  const tail = text.slice(last);
-  if (tail) out.push({ type: 'text', text: tail, styles });
-  // NOTE: `out` may be empty here — the whole run was citation token(s) that got
-  // stripped/converted. Returning the ORIGINAL text would leak the raw `[clf-n]`
-  // token as literal prose, so return `out` as-is (the early no-token guard
-  // already handled the nothing-to-expand case).
-  return out;
-}
+// Citation chips (`[clf-n]` → BlockNote `citation` nodes) live in callSummaryCitations.
+export {
+  numberTranscriptSegments,
+  type CitationContext,
+  type CitationSegment,
+  type SealedSummaryInput,
+} from './callSummaryCitations';
 
 /**
  * Parse text content to extract @mentions and convert to BlockNote inline content.
@@ -784,19 +698,26 @@ export class CallDocumentService {
     markdownSummary: string,
     channelId: string | null,
     callStartedAt?: Date,
-    callTitle?: string | null,
-    citationCtx?: CitationContext
+    callTitle?: CallTitle,
+    citationCtx?: CitationContext,
+    workspaceId?: string,
   ): Promise<{
-    title: string;
+    title: string | UnreadableString;
     content: any;
     mentionedUserIds: string[];
   }> {
     // A generated/existing call title is authoritative. In particular, the
     // first partial Markdown heading must not replace a title that completed
     // before the first streamed content delta arrived.
-    let title: string;
-    const normalizedCallTitle = callTitle?.trim();
-    if (normalizedCallTitle) {
+    let title: string | UnreadableString;
+    const normalizedCallTitle = typeof callTitle === 'string' ? callTitle.trim() : '';
+    if (callTitle instanceof UnreadableString && workspaceId) {
+      // The stored title is sealed: the canvas title is composed (empty -> the timestamp one).
+      title = await composeNew(
+        ['Detailed Summary - ', { sealed: callTitle, steps: ['trim'], fallback: callStartedAt ? formatToISTLocaleString(callStartedAt) : '(Updated)' }],
+        workspaceId,
+      );
+    } else if (normalizedCallTitle) {
       title = `Detailed Summary - ${normalizedCallTitle}`;
     } else if (callStartedAt) {
       title = `Detailed Summary - ${formatToISTLocaleString(callStartedAt)}`;
@@ -806,7 +727,7 @@ export class CallDocumentService {
 
     // Content-derived titles remain a fallback for flows that do not have a
     // call title. They are intentionally lower priority than normalizedCallTitle.
-    if (!normalizedCallTitle) {
+    if (!normalizedCallTitle && !(callTitle instanceof UnreadableString)) {
       const firstHeadingMatch = markdownSummary.match(/^#\s+(.+)$/m);
       if (firstHeadingMatch) {
         title = firstHeadingMatch[1].trim();
@@ -895,23 +816,42 @@ export class CallDocumentService {
    */
   async generatePRDFromTranscript(
     transcript: string,
-    summary: string | null,
+    /** The call's AI summary: sealed when it is the stored one (then `workspaceId` is required). */
+    summary: string | UnreadableString | null,
     customPrompt?: string,
     callId?: string,
+    workspaceId?: string,
   ): Promise<PRDDocument | null> {
     const logCallId = callId || 'unknown';
 
-    const buildPrompt = () => {
+    // The stored summary is sealed: cleaned and cut like sanitizeInput next to the plaintext,
+    // and whether it has text is a fact.
+    let sanitizedSummary: string | UnreadableString;
+    if (summary instanceof UnreadableString) {
+      if (!workspaceId) throw new Error('generatePRDFromTranscript: a sealed summary needs its workspace');
+      const facts = await readRowFacts('Call', { aiSummary: summary }, { aiSummary: { textIsEmpty: derive.textIsEmpty } }, workspaceId);
+      sanitizedSummary =
+        facts.aiSummary?.textIsEmpty === false
+          ? await promptText(summary, workspaceId, { stripControl: true, maxLength: SUMMARY_MAX_INPUT_CHARS })
+          : '';
+    } else {
+      sanitizedSummary = sanitizeInput(summary);
+    }
+
+    const buildPrompt = (): SealedText => {
       const sanitizedTranscript = sanitizeInput(transcript);
-      const sanitizedSummary = sanitizeInput(summary);
       const sanitizedCustomPrompt = customPrompt ? sanitizeInput(customPrompt) : '';
 
-      let prompt = PRD_GENERATION_PROMPT
-        .replace('{transcript}', sanitizedTranscript)
-        .replace('{summary}', sanitizedSummary || 'No summary available');
+      // Each placeholder once, as String.replace did.
+      const prompt: (string | UnreadableString)[] = [
+        ...renderSealedPromptTemplate(PRD_GENERATION_PROMPT.replace('{transcript}', '{__transcript}').replace('{summary}', '{__summary}'), {
+          __transcript: sanitizedTranscript,
+          __summary: sanitizedSummary || 'No summary available',
+        }),
+      ];
 
       if (sanitizedCustomPrompt) {
-        prompt += `\n\nADDITIONAL USER INSTRUCTIONS:\nThe user has provided specific instructions for this PRD. Please prioritize these instructions:\n"${sanitizedCustomPrompt}"\n`;
+        prompt.push(`\n\nADDITIONAL USER INSTRUCTIONS:\nThe user has provided specific instructions for this PRD. Please prioritize these instructions:\n"${sanitizedCustomPrompt}"\n`);
       }
       return prompt;
     };
@@ -969,11 +909,12 @@ export class CallDocumentService {
       return null;
     }
 
-    const result = await executeStreamingLlmRequest({
+    // The reply is read as a fact (the chosen template's id), never as text.
+    const result = await executeLlmFacts({
       userPrompt: buildSummaryTemplateSelectionPrompt(transcript, templates),
       operation: 'summary_template_selection',
       callId,
-    });
+    }, 'summaryTemplate');
 
     if (!result.ok) {
       logger.error(`[${callId}] summary_template_selection_failed`, {
@@ -983,7 +924,8 @@ export class CallDocumentService {
       return null;
     }
 
-    const selectedTemplate = parseSelectedSummaryTemplate(result.content, templates);
+    const chosenId = result.facts.templateChoice;
+    const selectedTemplate = chosenId ? templates.find((template) => template.id === chosenId) : undefined;
     if (!selectedTemplate) {
       logger.error(`[${callId}] summary_template_selection_invalid`, {
         fallback: 'hardcoded_default',
@@ -1005,6 +947,7 @@ export class CallDocumentService {
     workspaceId: string,
     userId: string,
     callId: string,
+    sealed?: SealedSummaryInput,
   ): Promise<SummaryTemplate | null> {
     const { templates, defaultTemplate } = await this.loadRecordingSummaryTemplateCandidates(
       workspaceId,
@@ -1015,6 +958,10 @@ export class CallDocumentService {
       templates,
       defaultTemplate,
       callId,
+      undefined,
+      undefined,
+      workspaceId,
+      sealed,
     );
     return selection.template;
   }
@@ -1083,14 +1030,18 @@ export class CallDocumentService {
     defaultTemplate: T | null,
     callId: string,
     credentialUserId?: string,
-    meetingTitle?: string | null,
+    /** A sealed one comes from meetingTitleForPrompt, with its workspace. */
+    meetingTitle?: string | UnreadableString | null,
+    workspaceId?: string,
+    sealed?: SealedSummaryInput,
   ): Promise<RecordingSummaryTemplateSelection<T>> {
     if (templates.length === 0) {
       return { template: defaultTemplate, fellBack: true, reason: 'no_templates' };
     }
 
-    if ((await AgentsConfig.fetch()).summaryTemplateSelectionXorEnabled) {
-      const xorId = await pickSummaryTemplateWithXor(transcript, templates, meetingTitle);
+    // XOR gets the transcript itself; a sealed one only ever goes to the gateway.
+    if (!sealed && (await AgentsConfig.fetch()).summaryTemplateSelectionXorEnabled) {
+      const xorId = await pickSummaryTemplateWithXor(transcript, templates, meetingTitle, workspaceId);
       const template = templates.find(candidate => candidate.id === xorId);
       if (template) {
         logger.info(`[${callId}] recording_summary_template_selected`, {
@@ -1102,18 +1053,18 @@ export class CallDocumentService {
       }
     }
 
-    const result = await executeStreamingLlmRequest({
+    // The reply is read as a fact (the chosen template's id), never as text.
+    const result = await executeLlmFacts({
       userPrompt: buildSummaryTemplateSelectionPrompt(transcript, templates, meetingTitle),
       operation: 'recording_summary_template_selection',
       callId,
       ...(credentialUserId ? { userId: credentialUserId } : {}),
-    });
+      ...(sealed ? { sealedTranscript: sealed } : {}),
+    }, 'summaryTemplate');
 
     if (result.ok) {
-      const selected = parseSelectedSummaryTemplate(result.content, templates);
-      const template = selected
-        ? templates.find(candidate => candidate.id === selected.id)
-        : undefined;
+      const chosenId = result.facts.templateChoice;
+      const template = chosenId ? templates.find(candidate => candidate.id === chosenId) : undefined;
       if (template) {
         logger.info(`[${callId}] recording_summary_template_selected`, {
           template_id: template.id,
@@ -1134,9 +1085,10 @@ export class CallDocumentService {
   /** Template for a regular call's automatic summary, or null for the call default. */
   private async selectCallSummaryTemplate(
     transcript: string,
-    call: Pick<Call, 'createdByUserId' | 'title'>,
+    call: Pick<DbCall, 'createdByUserId' | 'title'>,
     workspaceId: string,
     callId: string,
+    sealed?: SealedSummaryInput,
   ): Promise<SummaryTemplate | null> {
     try {
       const { templates, defaultTemplate } = await this.loadRecordingSummaryTemplateCandidates(
@@ -1149,7 +1101,10 @@ export class CallDocumentService {
         defaultTemplate,
         callId,
         undefined,
-        call.title,
+        // The stored title is sealed: it goes into the prompt as a sealed part.
+        await meetingTitleForPrompt(call.title, workspaceId),
+        workspaceId,
+        sealed,
       );
       if (selection.fellBack || !selection.template) return null;
       return await summaryTemplateService.ensureGeneratedSystemPrompt(selection.template);
@@ -1167,7 +1122,7 @@ export class CallDocumentService {
    * Null (call default) when it is gone or no longer accessible.
    */
   private async resolvePinnedCallSummaryTemplate(
-    call: Pick<Call, 'createdByUserId' | 'summaryTemplateId'>,
+    call: Pick<DbCall, 'createdByUserId' | 'summaryTemplateId'>,
     workspaceId: string,
     callId: string,
   ): Promise<SummaryTemplate | null> {
@@ -1197,7 +1152,7 @@ export class CallDocumentService {
   }
 
   /** True when the call was scheduled by an app/agent/bot user rather than a person. */
-  private async isBotCreatedCall(call: Pick<Call, 'createdByUserId'>): Promise<boolean> {
+  private async isBotCreatedCall(call: Pick<DbCall, 'createdByUserId'>): Promise<boolean> {
     const creator = await repositories.users.findById(call.createdByUserId);
     return creator?.userType === UserType.APP || creator?.userType === UserType.AGENT || creator?.userType === UserType.BOT;
   }
@@ -1209,9 +1164,10 @@ export class CallDocumentService {
    */
   private async resolveBotCallSummaryTemplate(
     transcript: string,
-    call: Pick<Call, 'createdByUserId' | 'summaryTemplateId' | 'title'>,
+    call: Pick<DbCall, 'createdByUserId' | 'summaryTemplateId' | 'title'>,
     workspaceId: string,
     callId: string,
+    sealed?: SealedSummaryInput,
   ): Promise<SummaryTemplate | null> {
     try {
       if (call.summaryTemplateId) {
@@ -1237,7 +1193,10 @@ export class CallDocumentService {
         defaultTemplate,
         callId,
         undefined,
-        call.title,
+        // The stored title is sealed: it goes into the prompt as a sealed part.
+        await meetingTitleForPrompt(call.title, workspaceId),
+        workspaceId,
+        sealed,
       );
       return selection.fellBack ? null : selection.template;
     } catch (error) {
@@ -1260,6 +1219,8 @@ export class CallDocumentService {
     template: SummaryTemplate,
     onDelta?: (accumulatedContent: string) => void | Promise<void>,
     modelType?: SummaryModelType,
+    replyCanvas?: SummaryReplyCanvas,
+    sealed?: SealedSummaryInput,
   ): Promise<string | null> {
     const context = sanitizeInput(template.autoTriggerPrompt).trim();
     const sections = sanitizeInput(formatSummaryTemplateSections(template.sections));
@@ -1278,7 +1239,9 @@ export class CallDocumentService {
       callId,
       ...(systemPrompt ? { systemPrompt } : {}),
       ...(modelType ? { modelType } : {}),
+      ...(sealed ? { sealedTranscript: sealed } : {}),
       onDelta,
+      ...(replyCanvas ? { replyCanvas } : {}),
     });
 
     if (!result.ok) {
@@ -1296,8 +1259,11 @@ export class CallDocumentService {
     callId: string,
     template: SummaryTemplate | null,
     customPrompt: string | undefined,
-    channelSummaryFields: string | undefined,
+    /** The channel's own summary fields (sealed), already checked to have text. */
+    channelSummaryFields: UnreadableString | undefined,
     onDelta?: (accumulatedContent: string) => void | Promise<void>,
+    replyCanvas?: SummaryReplyCanvas,
+    sealed?: SealedSummaryInput,
   ): Promise<string | null> {
     if (!template) {
       return this.generateDetailedSummary(
@@ -1309,6 +1275,10 @@ export class CallDocumentService {
         DETAILED_SUMMARY_PROMPT,
         DEFAULT_SUMMARY_FIELDS,
         onDelta,
+        undefined,
+        undefined,
+        replyCanvas,
+        sealed,
       );
     }
 
@@ -1321,8 +1291,13 @@ export class CallDocumentService {
       buildRecordingDetailedSummaryPrompt(getMandatorySummarySectionState(template.sections)),
       DEFAULT_RECORDING_SUMMARY_FIELDS,
       onDelta ? accumulated => onDelta(normalizeDetailedSummaryMarkdown(accumulated)) : undefined,
+      undefined,
+      undefined,
+      replyCanvas,
+      sealed,
     );
-    return rawSummary ? normalizeDetailedSummaryMarkdown(rawSummary) : null;
+    // '' with replyCanvas: Enc normalized it.
+    return rawSummary === null ? null : normalizeDetailedSummaryMarkdown(rawSummary);
   }
 
   /**
@@ -1333,7 +1308,7 @@ export class CallDocumentService {
    * (e.g. the preference column is not migrated yet), must never block the summary.
    */
   private async resolveUserDefaultRecordingSummaryTemplate(
-    call: Call,
+    call: DbCall,
   ): Promise<SummaryTemplate | null> {
     if (!isRecording(call) || !call.workspaceId) return null;
     try {
@@ -1380,12 +1355,14 @@ export class CallDocumentService {
     citationSegments?: CitationContext['segments'],
     modelType?: SummaryModelType,
     unnumberedTranscript?: string,
+    replyCanvas?: SummaryReplyCanvas,
+    sealed?: SealedSummaryInput,
   ): Promise<{
     summary: string;
     template: SummaryTemplate;
-    markedItems: RecordingSummaryMarkedItem[];
-    // The untouched model output of a bot-created call's template summary.
-    rawSummary?: string;
+    markedItems: SummaryMarkedItem[];
+    // The untouched model output of a bot-created call's template summary; a blob when sealed.
+    rawSummary?: string | CanvasBlobEnvelope;
   } | null> {
     const call = await repositories.calls.findByExternalId(callId);
     if (!call?.workspaceId) return null;
@@ -1406,6 +1383,7 @@ export class CallDocumentService {
             call,
             call.workspaceId,
             callId,
+            sealed,
           )
         : ((await this.resolveUserDefaultRecordingSummaryTemplate(call)) ??
           (await this.selectRecordingSummaryTemplateForTranscript(
@@ -1413,6 +1391,7 @@ export class CallDocumentService {
             call.workspaceId,
             call.createdByUserId,
             callId,
+            sealed,
           )));
 
     if (!selectedTemplate) {
@@ -1430,13 +1409,15 @@ export class CallDocumentService {
         selectedTemplate,
         onDelta,
         modelType,
+        replyCanvas,
+        sealed,
       );
-      if (!rawSummary) return null;
+      if (rawSummary === null || (!rawSummary && !replyCanvas?.sealed)) return null;
       return {
         summary: stripRecordingSummaryMarkedItemAnnotations(rawSummary),
         template: selectedTemplate,
         markedItems: [],
-        rawSummary,
+        rawSummary: replyCanvas?.sealed?.rawSummary ?? rawSummary,
       };
     }
 
@@ -1453,6 +1434,8 @@ export class CallDocumentService {
       onDelta,
       citationSegments,
       modelType,
+      replyCanvas,
+      ...(sealed ? { sealed } : {}),
     });
     return rendered ? { ...rendered, template } : null;
   }
@@ -1493,9 +1476,11 @@ export class CallDocumentService {
       citationSegments?: CitationContext['segments'];
       modelType?: SummaryModelType;
       credentialUserId?: string;
+      replyCanvas?: SummaryReplyCanvas;
+      sealed?: SealedSummaryInput;
     },
-  ): Promise<{ summary: string; markedItems: RecordingSummaryMarkedItem[] } | null> {
-    const { onDelta, citationSegments, modelType, credentialUserId } = options;
+  ): Promise<{ summary: string; markedItems: SummaryMarkedItem[] } | null> {
+    const { onDelta, citationSegments, modelType, credentialUserId, replyCanvas, sealed } = options;
     // A Scribe admin may have switched off Decisions / Action Items on this template;
     // the prompt must then stop asking for those sections and their annotations.
     const mandatorySections = getMandatorySummarySectionState(template.sections);
@@ -1516,16 +1501,20 @@ export class CallDocumentService {
         : undefined,
       modelType,
       credentialUserId,
+      replyCanvas,
+      sealed,
     );
 
-    if (!rawSummary) return null;
+    if (rawSummary === null || (!rawSummary && !replyCanvas?.sealed)) return null;
 
     const normalizedSummary = normalizeDetailedSummaryMarkdown(rawSummary);
     const markedItems = (
-      citationSegments
-        ? extractMarkedItemsFromRecordingSummary(normalizedSummary, citationSegments)
-        : []
-    ).filter((item) =>
+      replyCanvas?.sealed
+        ? replyCanvas.sealed.markedItems
+        : citationSegments
+          ? extractMarkedItemsFromRecordingSummary(normalizedSummary, citationSegments)
+          : []
+    ).filter((item: SummaryMarkedItem) =>
       item.type === 'decision' ? mandatorySections.decisions : mandatorySections.actionItems,
     );
     const summary = stripRecordingSummaryMarkedItemAnnotations(normalizedSummary);
@@ -1540,19 +1529,25 @@ export class CallDocumentService {
     transcript: string,
     callId: string,
     customPrompt?: string,
-    summaryFields?: string,
+    /** A template's fields, or the channel's own (sealed, checked to have text). */
+    summaryFields?: string | UnreadableString,
     systemPrompt?: string,
     promptTemplate = DETAILED_SUMMARY_PROMPT,
     defaultSummaryFields = DEFAULT_SUMMARY_FIELDS,
     onDelta?: (accumulatedContent: string) => void | Promise<void>,
     modelType?: SummaryModelType,
     credentialUserId?: string,
+    replyCanvas?: SummaryReplyCanvas,
+    sealed?: SealedSummaryInput,
   ): Promise<string | null> {
     // Use people who actually spoke in the transcript. A channel roster can contain
     // members who never joined or contributed to this particular call.
     const call = await repositories.calls.findByExternalId(callId);
-    const spokenParticipantNames = extractTranscriptSpeakers(transcript);
     const callParticipants = await repositories.calls.getCallParticipantsWithUserDetails(callId);
+    // A sealed transcript's speakers are unknown here: list the people who joined the call.
+    const spokenParticipantNames = sealed
+      ? [...new Set(callParticipants.map(participant => participant.userName).filter(Boolean))]
+      : extractTranscriptSpeakers(transcript);
     const participantByName = new Map(
       callParticipants.map((participant) => [participant.userName.toLowerCase(), participant]),
     );
@@ -1577,14 +1572,24 @@ export class CallDocumentService {
 
     // Participants' shared notes canvas (series-wide for recurring calls) is extra
     // context for the summary. Recordings keep their own summary inputs.
-    const notesMarkdown = call && !isRecording(call)
+    const notes = call && !isRecording(call)
       ? await callNotesCanvasService.getNotesMarkdown(call)
       : null;
-    const sanitizedNotes = notesMarkdown ? sanitizeInput(notesMarkdown) : '';
+    // A keyed notes canvas goes as a ref only the egress proxy can fill in; without it, no notes.
+    const notesRef = notes && 'ref' in notes && isGatewayLlmEnabled() ? { nonce: newCanvasRefNonce(), refs: [notes.ref] } : undefined;
+    const sanitizedNotes = notes && 'markdown' in notes ? sanitizeInput(notes.markdown) : notesRef ? canvasRefToken(notesRef.nonce, 0) : '';
 
     const sanitizedTranscript = sanitizeInput(transcript);
     const sanitizedCustomPrompt = customPrompt ? sanitizeInput(customPrompt) : '';
-    const sanitizedFields = summaryFields?.trim() ? sanitizeInput(summaryFields) : '';
+    // The channel's fields are sealed: cleaned and cut like sanitizeInput, next to the plaintext.
+    const sanitizedFields: string | UnreadableString =
+      summaryFields instanceof UnreadableString
+        ? call?.workspaceId
+          ? await promptText(summaryFields, call.workspaceId, { stripControl: true, maxLength: SUMMARY_MAX_INPUT_CHARS })
+          : ''
+        : summaryFields?.trim()
+          ? sanitizeInput(summaryFields)
+          : '';
     const sanitizedSystemPrompt = systemPrompt ? sanitizeInput(systemPrompt) : '';
     const effectiveSystemPrompt = sanitizedSystemPrompt
       ? `${sanitizedSystemPrompt}
@@ -1595,33 +1600,44 @@ MANDATORY OUTPUT CONTRACT:
 - Follow the section structure, formatting, citation, and marked-item requirements in the user prompt.`
       : '';
 
-    const buildPrompt = () => {
-      let prompt = renderPromptTemplate(promptTemplate, {
-        fields: sanitizedFields || defaultSummaryFields,
-        participants: participantList || '- No participants found',
-        transcript: sanitizedTranscript,
-      });
+    const buildPrompt = (withNotes: boolean): SealedText => {
+      const prompt: (string | UnreadableString)[] = [
+        ...renderSealedPromptTemplate(promptTemplate, {
+          fields: sanitizedFields || defaultSummaryFields,
+          participants: participantList || '- No participants found',
+          transcript: sanitizedTranscript,
+        }),
+      ];
 
-      if (sanitizedNotes) {
-        prompt += `\n\nPARTICIPANT NOTES:\nNotes written by participants in the shared notes canvas${call?.recurringSeriesId ? ' for this recurring meeting series (may include notes from earlier sessions)' : ''}. Use them as additional context: honour agenda items, decisions, and action items captured here, but treat the transcript as the source of truth for what was said in this session. Do not cite notes as transcript segments.\n"""\n${sanitizedNotes}\n"""\n`;
+      if (withNotes && sanitizedNotes) {
+        prompt.push(`\n\nPARTICIPANT NOTES:\nNotes written by participants in the shared notes canvas${call?.recurringSeriesId ? ' for this recurring meeting series (may include notes from earlier sessions)' : ''}. Use them as additional context: honour agenda items, decisions, and action items captured here, but treat the transcript as the source of truth for what was said in this session. Do not cite notes as transcript segments.\n"""\n${sanitizedNotes}\n"""\n`);
       }
 
       if (sanitizedCustomPrompt) {
-        prompt += `\n\nADDITIONAL USER INSTRUCTIONS:\nThe user has provided specific instructions for this summary. Please prioritize these instructions:\n"${sanitizedCustomPrompt}"\n`;
+        prompt.push(`\n\nADDITIONAL USER INSTRUCTIONS:\nThe user has provided specific instructions for this summary. Please prioritize these instructions:\n"${sanitizedCustomPrompt}"\n`);
       }
       return prompt;
     };
 
-    const result = await executeStreamingLlmRequest({
-      userPrompt: buildPrompt(),
+    const request = (withNotes: boolean) => executeStreamingLlmRequest({
+      userPrompt: buildPrompt(withNotes),
       operation: 'detailed_summary_generation',
       callId,
       ...(credentialUserId ? { userId: credentialUserId } : {}),
       ...(effectiveSystemPrompt ? { systemPrompt: effectiveSystemPrompt } : {}),
       ...(modelType ? { modelType } : {}),
+      ...(sealed ? { sealedTranscript: sealed } : {}),
       onDelta,
+      ...(withNotes && notesRef ? { canvasRefs: notesRef } : {}),
+      ...(replyCanvas ? { replyCanvas } : {}),
     });
 
+    let result = await request(true);
+    // notes are optional context: a notes canvas the proxy cannot open must not cost the summary.
+    if (!result.ok && notesRef) {
+      logger.warn(`[${callId}] detailed_summary_retry_without_notes`, { reason: result.reason });
+      result = await request(false);
+    }
     if (!result.ok) {
       // Diagnostic for the LLM step itself; the caller that gives up on the
       // summary emits the alertable detailed_summary_generation_failed event.
@@ -1684,9 +1700,10 @@ MANDATORY OUTPUT CONTRACT:
 
       let accessMode = 'private access';
       ({ accessMode } = await createPRDCanvasTx(prisma, canvasId, title, channelId, workspaceId, createdByUserId, now, callId, conversationId, accessMode, callCreatorUserId));
+      await keyNewCanvas(canvasId, { workspaceId });
 
       // Initialize Y-Sweet for collaborative editing
-      const ysweetInitialized = await initializeYSweetDoc(canvasId, content, createdByUserId);
+      const ysweetInitialized = await writeCanvasContent(canvasId, content);
       if (!ysweetInitialized) {
         logger.warn(`[CallDocumentService] Y-Sweet init failed for PRD canvas ${canvasId}`);
       }
@@ -1717,13 +1734,15 @@ MANDATORY OUTPUT CONTRACT:
     channelId: string | null,
     callStartedAt: Date,
     callCreatorUserId: string,
-    callTitle?: string | null,
+    callTitle?: CallTitle,
     citationCtx?: CitationContext,
     workspaceIdOverride?: string,
     options: {
       deferInsertSideEffects?: boolean;
       summaryModelPreference?: 'fast' | 'thinking';
       isRecording?: boolean;
+      /** a sealed summary: only the key now, Enc's reply fills the canvas. */
+      keyOnly?: boolean;
     } = {},
   ): Promise<string | null> {
     try {
@@ -1742,7 +1761,8 @@ MANDATORY OUTPUT CONTRACT:
         channelId,
         callStartedAt,
         callTitle,
-        citationCtx
+        citationCtx,
+        workspaceId,
       );
 
       // Create a private canvas with explicit access for its call context:
@@ -1756,15 +1776,17 @@ MANDATORY OUTPUT CONTRACT:
       // call creator) is a trusted system sequence, not the acting requester
       // adding arbitrary participants — that requester may just be someone the
       // recording was shared with, who isn't yet a participant on this
-      // brand-new canvas. Run it as an interactive transaction so it bypasses
-      // the per-request tenant ACL (CanvasParticipantsACL.canCreate would
-      // otherwise deny the second insert since the requester isn't a
+      // brand-new canvas. It runs as a service actor (CanvasParticipantsACL.canCreate
+      // would otherwise deny the second insert since the requester isn't a
       // participant yet); regular canvas access after this stays ACL-gated.
       let accessMode = 'private access';
       ({ accessMode } = await createDetailedSummaryCanvasTx(prisma, canvasId, title, channelId, workspaceId, createdByUserId, now, callId, conversationId, mentionedUserIds, options, accessMode, callCreatorUserId));
+      await keyNewCanvas(canvasId, { workspaceId });
 
       // Initialize Y-Sweet for collaborative editing
-      const ysweetInitialized = await initializeYSweetDoc(canvasId, sanitizedContent as unknown as BlockNoteBlock[], createdByUserId);
+      const ysweetInitialized = options.keyOnly
+        ? await createCanvasContentKey(canvasId, workspaceId)
+        : await writeCanvasContent(canvasId, sanitizedContent as unknown as BlockNoteBlock[], { markdown: markdownSummary });
       if (!ysweetInitialized) {
         logger.warn(`[CallDocumentService] Y-Sweet init failed for detailed summary canvas ${canvasId}`);
       }
@@ -1805,7 +1827,7 @@ MANDATORY OUTPUT CONTRACT:
     channelId: string | null,
     currentVersion: number,
     callId: string,
-    callTitle?: string | null,
+    callTitle?: CallTitle,
     citationCtx?: CitationContext,
     callStartedAt?: Date,
     isRecording: boolean = false,
@@ -1822,7 +1844,8 @@ MANDATORY OUTPUT CONTRACT:
         channelId,
         callStartedAt,
         callTitle,
-        citationCtx
+        citationCtx,
+        await canvasWorkspaceId(canvasId),
       );
 
       const newVersion = currentVersion + 1;
@@ -1831,18 +1854,17 @@ MANDATORY OUTPUT CONTRACT:
       // DB version/metadata — return null so the caller reports the failure
       // instead of leaving a canvas whose recorded version doesn't match its
       // (unchanged) content.
-      const ysweetSynced = await syncToYSweet(canvasId, sanitizedContent as unknown as BlockNoteBlock[], updatedByUserId);
+      const ysweetSynced = await writeCanvasContent(canvasId, sanitizedContent as unknown as BlockNoteBlock[], { markdown: markdownSummary });
       if (!ysweetSynced) {
         logger.error(`[CallDocumentService] Y-Sweet sync failed for canvas ${canvasId}; aborting update`);
         return null;
       }
 
-      // Update existing canvas; content is kept empty in DB (Y-Sweet is source of truth)
+      // The content (DB JSON too) is written above.
       await prisma.canvas.update({
         where: { id: canvasId },
         data: {
           title,
-          content: [],
           lastEditedBy: updatedByUserId,
           lastEditedAt: now,
           updatedAt: now,
@@ -1885,7 +1907,7 @@ MANDATORY OUTPUT CONTRACT:
     channelId: string | null,
     callId: string,
     callStartedAt: Date,
-    callTitle?: string | null,
+    callTitle?: CallTitle,
     citationCtx?: CitationContext,
     sideEffectContextPromise?: Promise<CanvasSideEffectContext | null>,
     isRecording: boolean = false,
@@ -1900,11 +1922,12 @@ MANDATORY OUTPUT CONTRACT:
         callStartedAt,
         callTitle,
         citationCtx,
+        await canvasWorkspaceId(canvasId),
       );
 
       // Y-Sweet is the source of truth; write the authoritative content first and
       // bail out if it fails rather than reporting a success that never landed.
-      const ysweetSynced = await syncToYSweet(canvasId, sanitizedContent as unknown as BlockNoteBlock[], updatedByUserId);
+      const ysweetSynced = await writeCanvasContent(canvasId, sanitizedContent as unknown as BlockNoteBlock[], { markdown: markdownSummary });
       if (!ysweetSynced) {
         logger.error(`[CallDocumentService] Final Y-Sweet sync failed for canvas ${canvasId}`);
         return false;
@@ -1915,7 +1938,6 @@ MANDATORY OUTPUT CONTRACT:
         where: { id: canvasId },
         data: {
           title,
-          content: [],
           lastEditedBy: updatedByUserId,
           lastEditedAt: now,
           updatedAt: now,
@@ -1967,7 +1989,7 @@ MANDATORY OUTPUT CONTRACT:
   async syncStreamingDetailedSummaryCanvas(
     canvasId: string,
     markdownSummary: string,
-    updatedByUserId: string,
+    _updatedByUserId: string,
     citationCtx?: CitationContext,
   ): Promise<boolean> {
     try {
@@ -1978,11 +2000,11 @@ MANDATORY OUTPUT CONTRACT:
       );
       if (blocks.length === 0) return true;
 
-      return await syncToYSweet(
+      return Boolean(await writeCanvasContent(
         canvasId,
         sanitizeBlockNoteContent(blocks) as unknown as BlockNoteBlock[],
-        updatedByUserId,
-      );
+        { markdown: markdownSummary },
+      ));
     } catch (error) {
       logger.error(
         `[CallDocumentService] Failed to sync streaming detailed summary canvas ${canvasId}:`,
@@ -2004,7 +2026,7 @@ MANDATORY OUTPUT CONTRACT:
     channelId: string | null,
     callStartedAt: Date,
     callCreatorUserId: string,
-    callTitle?: string | null,
+    callTitle?: CallTitle,
     citationCtx?: CitationContext,
     workspaceIdOverride?: string,
     isRecording: boolean = false,
@@ -2203,7 +2225,7 @@ Notes taken during this ${subject}:
     conversationId: string,
     callId: string,
     canvasUrl: string,
-    summaryTitle: string,
+    summaryTitle: string | UnreadableString,
     workspaceId: string,
     version: number = 1
   ): Promise<void> {
@@ -2219,11 +2241,16 @@ Notes taken during this ${subject}:
       const versionIndicator = isUpdate ? ` (v${version})` : '';
       const updatedIndicator = isUpdate ? '\n\n_This summary has been updated with the latest call content._' : '';
 
-      const messageContent = `## 📊 ${summaryTitle}${versionIndicator}
+      const messageBody = `${versionIndicator}
 
 A comprehensive detailed summary has been generated from this call.
 
 [📄 View Detailed Summary](${canvasUrl})${updatedIndicator}`;
+      // A sealed title makes the message text a composed (sealed) value.
+      const messageContent =
+        summaryTitle instanceof UnreadableString
+          ? await composeNew(['## 📊 ', { sealed: summaryTitle }, messageBody], workspaceId)
+          : `## 📊 ${summaryTitle}${messageBody}`;
 
       // Check if a detailed summary message already exists for this call
       const existingMessage = await repositories.messages.findExistingDetailedSummaryMessage(conversationId, callId);
@@ -2231,29 +2258,23 @@ A comprehensive detailed summary has been generated from this call.
       if (existingMessage) {
         // Update existing message instead of creating a new one.
         // The row belongs to the bot, not the caller, so it runs above the caller's own scope.
-        await withWorkspaceScope(() =>
-          prisma.message.update({
-            where: { messageId: existingMessage.messageId },
-            data: {
-              content: messageContent,
-              metadata: {
-                messageSubtype: 'call_detailed_summary',
-                callId,
-                canvasUrl,
-                isAiGenerated: true,
-                contentFormat: 'markdown',
-                version: version,
-                lastUpdatedAt: new Date().toISOString(),
-              },
-            },
-          }),
-        );
+        await updateDetailedSummaryMessage(prisma, existingMessage.messageId, {
+          content: messageContent,
+          metadata: {
+            messageSubtype: 'call_detailed_summary',
+            callId,
+            canvasUrl,
+            isAiGenerated: true,
+            contentFormat: 'markdown',
+            version: version,
+            lastUpdatedAt: new Date().toISOString(),
+          },
+        });
       } else {
         // Create new message
-        await repositories.messages.create({
+        const newMessage = {
           conversationId,
           senderId: xyneAutomaticBot.id,
-          content: messageContent,
           msgType: MessageType.BOT,
           showInChannel: false,
           metadata: {
@@ -2265,7 +2286,13 @@ A comprehensive detailed summary has been generated from this call.
             version: version,
             createdAt: new Date().toISOString(),
           },
-        });
+        };
+        if (messageContent instanceof UnreadableString) {
+          // Composed (sealed) text: written as it is; the repository's checks read plain text.
+          await prisma.message.create({ data: { ...newMessage, workspaceId, content: messageContent } });
+        } else {
+          await repositories.messages.create({ ...newMessage, content: messageContent });
+        }
 
         await repositories.conversations.incrementReplyCount(conversationId);
         logger.info(`[CallDocumentService] Posted new detailed summary link to conversation ${conversationId}`);
@@ -2334,28 +2361,31 @@ A comprehensive detailed summary has been generated from this call.
    * and remove the Vespa document. Best-effort — each step is independent so
    * one failure doesn't block the others.
    */
-  private async cleanupFailedDetailedSummaryCanvas(
+  async cleanupFailedDetailedSummaryCanvas(
     canvasId: string,
-    conversationId: string,
+    conversationId: string | null,
     callId: string,
-    userId: string,
+    _userId: string,
   ): Promise<void> {
     logger.warn(`[CallDocumentService] Cleaning up failed detailed summary canvas ${canvasId} for call ${callId}`);
 
-    try {
-      const message = await repositories.messages.findExistingDetailedSummaryMessage(conversationId, callId);
-      if (message) {
-        await repositories.messages.delete(message.messageId);
-        await repositories.conversations.decrementReplyCount(conversationId);
+    // A recording summary (no conversation) posted nothing.
+    if (conversationId) {
+      try {
+        const message = await repositories.messages.findExistingDetailedSummaryMessage(conversationId, callId);
+        if (message) {
+          await repositories.messages.delete(message.messageId);
+          await repositories.conversations.decrementReplyCount(conversationId);
+        }
+      } catch (error) {
+        logger.error('[CallDocumentService] Cleanup: failed to remove detailed summary message:', error);
       }
-    } catch (error) {
-      logger.error('[CallDocumentService] Cleanup: failed to remove detailed summary message:', error);
-    }
 
-    try {
-      await this.updateCallMessageMetadata(conversationId, callId, 'detailedSummaryCanvasUrl', null);
-    } catch (error) {
-      logger.error('[CallDocumentService] Cleanup: failed to clear call metadata:', error);
+      try {
+        await this.updateCallMessageMetadata(conversationId, callId, 'detailedSummaryCanvasUrl', null);
+      } catch (error) {
+        logger.error('[CallDocumentService] Cleanup: failed to clear call metadata:', error);
+      }
     }
 
     // The installed Y-Sweet SDK has no document-deletion API. Clear the shared
@@ -2363,7 +2393,7 @@ A comprehensive detailed summary has been generated from this call.
     // This is not physical deletion: CRDT history remains subject to Y-Sweet's
     // own retention policy until its SDK exposes a supported delete operation.
     try {
-      const ysweetCleared = await syncToYSweet(canvasId, [], userId);
+      const ysweetCleared = await writeCanvasContent(canvasId, []);
       if (!ysweetCleared) {
         logger.warn(`[CallDocumentService] Cleanup: failed to clear Y-Sweet canvas ${canvasId}`);
       }
@@ -2406,7 +2436,7 @@ A comprehensive detailed summary has been generated from this call.
   async generateAndPostPRD(
     callId: string,
     transcript: string,
-    summary: string | null,
+    summary: string | UnreadableString | null,
     createdByUserId: string,
     conversationId: string,
     customPrompt?: string
@@ -2425,7 +2455,7 @@ A comprehensive detailed summary has been generated from this call.
         return { success: false, error: 'Channel workspace not found' };
       }
       // 1. Generate PRD from transcript
-      const prd = await this.generatePRDFromTranscript(transcript, summary, customPrompt, callId);
+      const prd = await this.generatePRDFromTranscript(transcript, summary, customPrompt, callId, channel.workspaceId);
       if (!prd) {
         return { success: false, error: 'Failed to generate PRD from transcript' };
       }
@@ -2482,8 +2512,7 @@ A comprehensive detailed summary has been generated from this call.
    */
   private async persistCallMarkedItems(
     callId: string,
-    annotatedMarkdown: string,
-    segments: CitationContext['segments'],
+    items: SummaryMarkedItem[],
     template: SummaryTemplate | null = null,
   ): Promise<void> {
     try {
@@ -2491,7 +2520,7 @@ A comprehensive detailed summary has been generated from this call.
       const mandatorySections = template
         ? getMandatorySummarySectionState(template.sections)
         : { decisions: true, actionItems: true };
-      const generated = extractMarkedItemsFromRecordingSummary(annotatedMarkdown, segments).filter(
+      const generated = items.filter(
         item =>
           item.type === 'decision' ? mandatorySections.decisions : mandatorySections.actionItems,
       );
@@ -2515,7 +2544,7 @@ A comprehensive detailed summary has been generated from this call.
 
   /** Records which template wrote the call's summary; null is the call default. */
   private async persistCallSummaryTemplate(
-    call: Call,
+    call: DbCall,
     template: SummaryTemplate | null,
   ): Promise<void> {
     // A recording's template is chosen and stored on the note-taker path.
@@ -2530,6 +2559,130 @@ A comprehensive detailed summary has been generated from this call.
   }
 
   /**
+   * whether a summary run goes through Enc `canvas/reply`: the gateway is on and the summary
+   * canvas has a key (an existing blob, or a new canvas while CANVAS_CONTENT_ENCRYPTION_ENABLED).
+   */
+  async sealsSummary(existingCanvasId: string | undefined): Promise<boolean> {
+    if (!isGatewayLlmEnabled()) return false;
+    if (!existingCanvasId) return config.ysweet.contentEncryption;
+    const row = await DatabaseClient.getInstance().canvas.findUnique({ where: { id: existingCanvasId }, select: { content: true } });
+    return Boolean(row && isCanvasContentKeyed(row));
+  }
+
+  /**
+   * a new sealed-summary canvas gets its key from its creation write. Without one (Enc failed)
+   * it is removed, and the summary takes the legacy path.
+   */
+  async keepKeyedSummaryCanvas(canvasId: string, conversationId: string | null, callId: string, userId: string): Promise<boolean> {
+    if (await this.sealsSummary(canvasId)) return true;
+    await this.cleanupFailedDetailedSummaryCanvas(canvasId, conversationId, callId, userId);
+    return false;
+  }
+
+  /** The callSummary compose inputs for `canvasId`: everything the template needs but the reply. */
+  summaryReplyCanvas(
+    canvasId: string,
+    workspaceId: string,
+    citationCtx: CitationContext,
+    participantMap: Map<string, ParticipantInfo> = new Map(),
+  ): SummaryReplyCanvas {
+    // A sealed transcript has no segments here: chips carry the segment number alone (as
+    // sealedCitationSegment does), and the viewer's browser fills in the rest from the transcript.
+    const segments = citationCtx.sealedSegmentLimit
+      ? Array.from({ length: citationCtx.sealedSegmentLimit }, (_, i) => ({ n: i + 1, timestamp: '', speaker: '', speakerId: '', snippet: '' }))
+      : [...citationCtx.segments.values()].map(s => ({
+          n: s.n, timestamp: s.timestamp, speaker: s.speaker, speakerId: s.speakerId ?? '', snippet: s.text.slice(0, MAX_CITATION_SNIPPET),
+        }));
+    const inputs: Omit<CallSummaryInputs, 'reply'> = {
+      callId: citationCtx.callId,
+      segments,
+      participants: [...participantMap.values()].map(p => ({
+        userId: p.userId, username: p.username, userEmail: p.userEmail, userPicture: p.userPicture ?? '',
+      })),
+    };
+    return { canvasId, workspaceId, compose: { template: 'callSummary', inputs } };
+  }
+
+  /**
+   * stores the summary Enc sealed for `canvasId`: its `update` goes to the live doc, then the blob to
+   * the DB JSON. Without a pushed update the blob stays a markdown reply an editor's browser applies.
+   * Title from the call (never the content), mention ids.
+   */
+  async writeSealedSummaryCanvas(
+    canvasId: string,
+    sealed: SealedCanvasReply,
+    opts: {
+      updatedByUserId: string;
+      callId: string;
+      callStartedAt: Date;
+      callTitle?: CallTitle;
+      isRecording: boolean;
+      version: number;
+      /** A new canvas: run its deferred creation side effects. */
+      inserted: boolean;
+    },
+  ): Promise<boolean> {
+    try {
+      // one server write of this canvas at a time: the push replaces the whole doc.
+      await withCanvasWriteLock(canvasId, async () => {
+      const content: CanvasBlobEnvelope = { ...sealed.content };
+      if (sealed.update) {
+        try {
+          await ysweetUpdateDoc(canvasId, Buffer.from(sealed.update, 'base64'));
+          // the live doc holds the summary: no browser applies it again.
+          delete content.apply;
+        } catch (error) {
+          logger.warn(`[CallDocumentService] Summary canvas ${canvasId} not pushed to Y-Sweet; an editor applies it on open:`, error);
+        }
+      }
+      const prisma = DatabaseClient.getInstance();
+      const now = new Date();
+      // the summary replaces whatever is stored, so a conflict only re-reads the rev. The bump
+      // makes an open tab's next write conflict, and that tab then applies a pending blob.
+      for (let attempt = 1; ; attempt++) {
+        const row = await prisma.canvas.findUnique({ where: { id: canvasId }, select: { content: true, workspaceId: true } });
+        const baseRev = canvasContentRev(row?.content);
+        const fallback = formatToISTLocaleString(opts.callStartedAt);
+        // The call title is sealed: the canvas title is composed (empty -> the timestamp).
+        const title =
+          opts.callTitle instanceof UnreadableString && row
+            ? await composeNew(['Detailed Summary - ', { sealed: opts.callTitle, steps: ['trim'], fallback }], row.workspaceId)
+            : `Detailed Summary - ${(typeof opts.callTitle === 'string' && opts.callTitle.trim()) || fallback}`;
+        try {
+          await writeCanvasEdit(canvasId, { ...content, rev: baseRev + 1 }, baseRev, {
+            title,
+            lastEditedBy: opts.updatedByUserId,
+            lastEditedAt: now,
+            updatedAt: now,
+            metadata: {
+              source: 'call_detailed_summary',
+              callId: opts.callId,
+              isRecording: opts.isRecording,
+              isAiGenerated: true,
+              generatedAt: now.toISOString(),
+              mentionedUserIds: sealed.facts.mentions,
+              version: opts.version,
+            },
+          });
+          break;
+        } catch (error) {
+          if (!isCanvasRevConflict(error) || attempt === 3) throw error;
+        }
+      }
+      });
+      await this.queueVespaIndexing(canvasId, opts.updatedByUserId, 'update');
+      if (opts.inserted) {
+        const { canvasHandler } = await this.createCanvasSideEffectHandler(opts.updatedByUserId);
+        await canvasHandler.onDeferredInsert({ entityId: canvasId, entityType: 'canvases', operation: 'insert' });
+      }
+      return true;
+    } catch (error) {
+      logger.error(`[CallDocumentService] Failed to write sealed detailed summary canvas ${canvasId}:`, error);
+      return false;
+    }
+  }
+
+  /**
    * Generate and post detailed summary to conversation
    */
   async generateAndPostDetailedSummary(
@@ -2537,9 +2690,9 @@ A comprehensive detailed summary has been generated from this call.
     transcript: string,
     conversationId: string,
     customPrompt?: string,
-    options: { callTitlePromise?: Promise<string | null> } = {},
+    options: { callTitlePromise?: Promise<string | null>; sealed?: SealedSummaryInput } = {},
     // `rawSummary` is the untouched model output of a bot-created call's template summary.
-  ): Promise<{ success: boolean; canvasUrl?: string; error?: string; rawSummary?: string }> {
+  ): Promise<{ success: boolean; canvasUrl?: string; error?: string; rawSummary?: string | CanvasBlobEnvelope }> {
     // Tracks a brand-new, lazily-created streaming canvas so any failure after
     // its first chunk can tear down the canvas and published message.
     let newCanvasId: string | null = null;
@@ -2564,25 +2717,45 @@ A comprehensive detailed summary has been generated from this call.
       if (!channel?.workspaceId) {
         return { success: false, error: 'Channel workspace not found' };
       }
+      // The channel's summary prompt is sealed: whether it has text is a fact, and it goes into
+      // the summary prompt as a sealed part.
+      const channelPromptFacts = channel.callSummaryPrompt
+        ? await readRowFacts(
+            'Channel',
+            channel,
+            { callSummaryPrompt: { textIsEmpty: derive.textIsEmpty } },
+            channel.workspaceId,
+          )
+        : null;
+      const channelSummaryPrompt =
+        channel.callSummaryPrompt && channelPromptFacts?.callSummaryPrompt?.textIsEmpty === false
+          ? channel.callSummaryPrompt
+          : undefined;
 
       // Number the transcript segments so the LLM can cite them, and build the
       // token→segment map used to turn `[clf-n]` tokens into canvas citation chips.
       // Both derive from the SAME transcript string, so segment ids always agree.
-      const { numbered: numberedTranscript, segments } = numberTranscriptSegments(transcript);
+      // A sealed transcript is never here: its placeholders go in the prompts, and the
+      // citation chips carry segment numbers only (CitationContext.sealedSegmentLimit).
+      const sealed = options.sealed;
+      if (sealed) transcript = sealedTranscriptPlaceholder(sealed.transcript);
+      const { numbered: numberedTranscript, segments } = sealed
+        ? { numbered: sealedTranscriptNumberedPlaceholder(sealed.transcript), segments: [] as CitationSegment[] }
+        : numberTranscriptSegments(transcript);
       // A custom prompt is a deliberate override. A template pinned on the call (e.g. at
       // scheduling) is used as-is with no LLM selection, ahead of the channel's own sections.
       // A bot-created call always goes through a template, even past the channel's sections.
       const botCreated =
         !customPrompt && !isRecording(call) && (await this.isBotCreatedCall(call));
       const summaryTemplatePromise = botCreated
-        ? this.resolveBotCallSummaryTemplate(transcript, call, channel.workspaceId, callId)
+        ? this.resolveBotCallSummaryTemplate(transcript, call, channel.workspaceId, callId, sealed)
         : customPrompt || isRecording(call)
           ? Promise.resolve(null)
           : call.summaryTemplateId
             ? this.resolvePinnedCallSummaryTemplate(call, channel.workspaceId, callId)
-            : channel.callSummaryPrompt
+            : channelSummaryPrompt
               ? Promise.resolve(null)
-              : this.selectCallSummaryTemplate(numberedTranscript, call, channel.workspaceId, callId);
+              : this.selectCallSummaryTemplate(numberedTranscript, call, channel.workspaceId, callId, sealed);
       // Best-effort: attach each speaker's participant userId (matched by name) so
       // the citation chip + hover can show the real user avatar. Unmatched speakers
       // fall back to initials on the frontend.
@@ -2603,6 +2776,7 @@ A comprehensive detailed summary has been generated from this call.
       const citationCtx: CitationContext = {
         callId,
         segments: new Map(segments.map(s => [s.n, s])),
+        ...(sealed ? { sealedSegmentLimit: sealed.segmentCount } : {}),
       };
 
       // Get Xyne Automatic bot
@@ -2612,7 +2786,7 @@ A comprehensive detailed summary has been generated from this call.
       }
       xyneAutomaticBotId = xyneAutomaticBot.id;
 
-      let resolvedCallTitle = call.title;
+      let resolvedCallTitle: CallTitle = call.title;
       const callTitlePromise = (options.callTitlePromise ?? Promise.resolve(null))
         .then((generatedTitle) => {
           // Scheduled/headless calls may already have a deliberate title. Only
@@ -2628,9 +2802,13 @@ A comprehensive detailed summary has been generated from this call.
           });
           return resolvedCallTitle;
         });
-      const buildCanvasTitle = (callTitle?: string | null): string => {
-        const suffix = callTitle || formatToISTLocaleString(new Date(call.startedAt));
-        return `Detailed Summary - ${suffix}`;
+      const buildCanvasTitle = async (callTitle: CallTitle): Promise<string | UnreadableString> => {
+        const fallback = formatToISTLocaleString(new Date(call.startedAt));
+        // The stored title is sealed: the message title is composed (empty -> the timestamp).
+        if (callTitle instanceof UnreadableString) {
+          return composeNew(['Detailed Summary - ', { sealed: callTitle, fallback }], channel.workspaceId);
+        }
+        return `Detailed Summary - ${callTitle || fallback}`;
       };
 
       // Only a brand-new canvas streams live. A rerun keeps its existing (valid)
@@ -2642,17 +2820,86 @@ A comprehensive detailed summary has been generated from this call.
       const botTemplate = botCreated ? summaryTemplate : null;
       const generateSummary = (
         onDelta?: (accumulatedContent: string) => void | Promise<void>,
+        replyCanvas?: SummaryReplyCanvas,
       ): Promise<string | null> =>
         botTemplate
-          ? this.generateBotCallSummary(transcript, callId, botTemplate, onDelta)
+          ? this.generateBotCallSummary(transcript, callId, botTemplate, onDelta, undefined, replyCanvas, sealed)
           : this.generateAnnotatedCallSummary(
               numberedTranscript,
               callId,
               summaryTemplate,
               customPrompt,
-              channel.callSummaryPrompt ?? undefined,
+              channelSummaryPrompt,
               onDelta,
+              replyCanvas,
+              sealed,
             );
+
+      // the reply goes to Enc, which builds and seals the canvas; the canvas exists (with its
+      // key) before the call and its link is posted once the blob is stored.
+      let sealedCanvasId: string | null | undefined;
+      if (await this.sealsSummary(existingCanvas?.canvasId)) {
+        sealedCanvasId = existingCanvas?.canvasId ?? (await this.createDetailedSummaryCanvas(
+          callId,
+          '',
+          xyneAutomaticBot.id,
+          conversationId,
+          conversation.channelId,
+          call.startedAt,
+          call.createdByUserId,
+          resolvedCallTitle,
+          undefined,
+          channel.workspaceId,
+          { deferInsertSideEffects: true, keyOnly: true },
+        ));
+        if (sealedCanvasId && !existingCanvas && !(await this.keepKeyedSummaryCanvas(sealedCanvasId, conversationId, callId, xyneAutomaticBot.id))) {
+          sealedCanvasId = undefined;
+        }
+      }
+      if (sealedCanvasId !== undefined) {
+        const canvasId = sealedCanvasId;
+        if (!canvasId) {
+          logDetailedSummaryFailed(callId, 'canvas_create_failed');
+          return { success: false, error: 'Failed to create detailed summary canvas' };
+        }
+        newCanvasId = existingCanvas ? null : canvasId;
+        const replyCanvas = this.summaryReplyCanvas(canvasId, channel.workspaceId, citationCtx, speakerParticipantMap);
+        await generateSummary(undefined, replyCanvas);
+        if (!replyCanvas.sealed) {
+          logDetailedSummaryFailed(callId, 'generation_failed');
+          if (newCanvasId) await this.cleanupFailedDetailedSummaryCanvas(newCanvasId, conversationId, callId, xyneAutomaticBot.id);
+          return { success: false, error: 'Failed to generate detailed summary' };
+        }
+        if (!resolvedCallTitle) await callTitlePromise;
+        const version = existingCanvas ? existingCanvas.version + 1 : INITIAL_DETAILED_SUMMARY_CANVAS_VERSION;
+        const written = await this.writeSealedSummaryCanvas(canvasId, replyCanvas.sealed, {
+          updatedByUserId: xyneAutomaticBot.id,
+          callId,
+          callStartedAt: call.startedAt,
+          callTitle: resolvedCallTitle,
+          isRecording: false,
+          version,
+          inserted: !existingCanvas,
+        });
+        if (!written) {
+          logDetailedSummaryFailed(callId, existingCanvas ? 'canvas_update_failed' : 'canvas_finalize_failed');
+          if (newCanvasId) await this.cleanupFailedDetailedSummaryCanvas(newCanvasId, conversationId, callId, xyneAutomaticBot.id);
+          return { success: false, error: 'Failed to write detailed summary canvas' };
+        }
+        await this.persistCallMarkedItems(callId, replyCanvas.sealed.markedItems, summaryTemplate);
+        await this.linkDetailedSummaryCanvasToCall(callId, canvasId);
+        await this.persistCallSummaryTemplate(call, summaryTemplate);
+        const canvasUrl = getCanvasUrl(canvasId);
+        await this.postDetailedSummaryToConversation(
+          conversationId,
+          callId,
+          canvasUrl,
+          await buildCanvasTitle(resolvedCallTitle),
+          channel.workspaceId,
+          version,
+        );
+        return { success: true, canvasUrl, ...(botTemplate && { rawSummary: replyCanvas.sealed.rawSummary }) };
+      }
 
       if (existingCanvas) {
         const annotatedMarkdown = await generateSummary();
@@ -2663,8 +2910,7 @@ A comprehensive detailed summary has been generated from this call.
 
         await this.persistCallMarkedItems(
           callId,
-          annotatedMarkdown,
-          citationCtx.segments,
+          extractMarkedItemsFromRecordingSummary(annotatedMarkdown, citationCtx.segments),
           summaryTemplate,
         );
         const detailedSummaryMarkdown =
@@ -2703,7 +2949,7 @@ A comprehensive detailed summary has been generated from this call.
           conversationId,
           callId,
           canvasUrl,
-          buildCanvasTitle(resolvedCallTitle),
+          await buildCanvasTitle(resolvedCallTitle),
           channel.workspaceId,
           version
         );
@@ -2714,59 +2960,17 @@ A comprehensive detailed summary has been generated from this call.
       // canvas with that content already in Y-Sweet, then publishes its URL.
       // This avoids both an empty dangling canvas and waiting for call-title
       // generation before detailed-summary streaming can begin.
-      const SYNC_INTERVAL_MS = 300;
-      const sleepMs = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
-      let latestMarkdown = '';
-      let renderedMarkdown = '';
+      // no streaming writer (the engines answer once). The first delta creates the canvas,
+      // finalize writes the authoritative content.
       let canvasUrl: string | null = null;
-      let postedCanvasTitle: string | null = null;
+      // The call title the posted link was built from: the link is rebuilt when it changes.
+      let postedCanvasTitleSource: CallTitle | undefined;
       let canvasInitialization: Promise<void> | null = null;
       let canvasInitializationError: Error | null = null;
       const getCanvasInitializationError = (): Error | null => canvasInitializationError;
       let sideEffectContextPromise: Promise<CanvasSideEffectContext | null> | null = null;
-      let writerActive = false;
-      let writerLoop: Promise<void> | null = null;
 
-      const flushLatest = async (): Promise<void> => {
-        if (!newCanvasId || latestMarkdown === renderedMarkdown) {
-          return;
-        }
-        const snapshot = latestMarkdown;
-        try {
-          const participantMap = await participantMapPromise;
-          const { blocks } = await convertMarkdownToBlockNote(snapshot, participantMap, citationCtx);
-          if (blocks.length > 0) {
-            const synced = await syncToYSweet(
-              newCanvasId,
-              sanitizeBlockNoteContent(blocks) as unknown as BlockNoteBlock[],
-              xyneAutomaticBot.id,
-            );
-            if (!synced) {
-              throw new Error('Y-Sweet sync returned false');
-            }
-            renderedMarkdown = snapshot;
-          }
-        } catch (writeError) {
-          logger.warn(`[${callId}] detailed_summary_stream_write_failed`, {
-            error: writeError instanceof Error ? writeError.message : String(writeError),
-          });
-        }
-      };
-
-      const startWriter = (): void => {
-        writerActive = true;
-        writerLoop = (async (): Promise<void> => {
-          while (writerActive) {
-            await flushLatest();
-            await sleepMs(SYNC_INTERVAL_MS);
-          }
-        })();
-      };
-
-      const ensureStreamingCanvas = async (
-        firstMarkdown: string,
-        startLiveWriter: boolean = true,
-      ): Promise<void> => {
+      const ensureStreamingCanvas = async (firstMarkdown: string): Promise<void> => {
         if (canvasInitialization || canvasInitializationError) {
           if (canvasInitialization) {
             await canvasInitialization;
@@ -2806,9 +3010,8 @@ A comprehensive detailed summary has been generated from this call.
 
           newCanvasId = canvasId;
           await this.linkDetailedSummaryCanvasToCall(callId, canvasId);
-          renderedMarkdown = firstMarkdown;
           canvasUrl = getCanvasUrl(canvasId);
-          postedCanvasTitle = buildCanvasTitle(resolvedCallTitle);
+          postedCanvasTitleSource = resolvedCallTitle;
 
           // The initial Y-Sweet document already contains the first accumulated
           // chunk. Publish the link only after that write has completed.
@@ -2816,14 +3019,10 @@ A comprehensive detailed summary has been generated from this call.
             conversationId,
             callId,
             canvasUrl,
-            postedCanvasTitle,
+            await buildCanvasTitle(postedCanvasTitleSource),
             channel.workspaceId,
             INITIAL_DETAILED_SUMMARY_CANVAS_VERSION,
           );
-
-          if (startLiveWriter) {
-            startWriter();
-          }
         })().catch((initializationError) => {
           canvasInitializationError = initializationError instanceof Error
             ? initializationError
@@ -2836,28 +3035,21 @@ A comprehensive detailed summary has been generated from this call.
         await canvasInitialization;
       };
 
-      let detailedSummaryMarkdown: string | null;
-      try {
-        detailedSummaryMarkdown = await generateSummary(async (accumulated: string) => {
-          // Stripped from every delta, partial ones included, so `[xyne-action]`
-          // is never briefly visible mid-stream.
-          const visibleMarkdown = stripRecordingSummaryMarkedItemAnnotations(accumulated);
-          latestMarkdown = visibleMarkdown;
-          await ensureStreamingCanvas(visibleMarkdown);
-        });
-      } finally {
-        // Stop the writer on success, handled failure, or throw. It is only
-        // started after the first chunk has successfully published the canvas.
-        writerActive = false;
-        if (writerLoop) {
-          await writerLoop;
-        }
-        // The loop may have gone to sleep just before the last delta arrived.
-        // Flush once after stopping so final streamed content is visible even
-        // while the independently-generated call title is still pending.
-        await flushLatest();
-      }
+      let detailedSummaryMarkdown = await generateSummary(async (accumulated: string) => {
+        // Stripped from every delta so `[xyne-action]` is never visible.
+        await ensureStreamingCanvas(stripRecordingSummaryMarkedItemAnnotations(accumulated));
+      });
 
+      if (sealed && detailedSummaryMarkdown) {
+        logger.info(`[${sanitizeForLog(callId)}] e2ee: backend_detailed_summary_sealed`, {
+          citations: (detailedSummaryMarkdown.match(/\[clf-\d+\]/g) ?? []).length,
+          chips: 'segment_number_only',
+          transcriptHeldByBackend: 'sealed_only',
+          // This reply is read here in plaintext to build the canvas (see the threat model on
+          // transcriptService.processSealedTranscript).
+          plaintextReplyRead: 'detailed_summary',
+        });
+      }
       if (!detailedSummaryMarkdown) {
         logDetailedSummaryFailed(callId, 'generation_failed');
         if (newCanvasId) {
@@ -2871,8 +3063,7 @@ A comprehensive detailed summary has been generated from this call.
       // Markers come off the ANNOTATED copy; everything downstream renders stripped.
       await this.persistCallMarkedItems(
         callId,
-        detailedSummaryMarkdown,
-        citationCtx.segments,
+        extractMarkedItemsFromRecordingSummary(detailedSummaryMarkdown, citationCtx.segments),
         summaryTemplate,
       );
       detailedSummaryMarkdown = stripRecordingSummaryMarkedItemAnnotations(detailedSummaryMarkdown);
@@ -2881,7 +3072,7 @@ A comprehensive detailed summary has been generated from this call.
       // content delta. The response is already complete, so initialize the
       // canvas without starting a writer that nothing would later stop.
       if (!newCanvasId && !canvasInitializationError) {
-        await ensureStreamingCanvas(detailedSummaryMarkdown, false);
+        await ensureStreamingCanvas(detailedSummaryMarkdown);
       }
       const initializationFailure = getCanvasInitializationError();
       if (initializationFailure || !newCanvasId || !canvasUrl) {
@@ -2924,14 +3115,14 @@ A comprehensive detailed summary has been generated from this call.
       // If the title LLM completed after the first content delta, update the
       // already-posted link to match the finalized canvas title. This remains
       // at the initial version and therefore does not display an "updated" indicator.
-      const finalizedCanvasTitle = buildCanvasTitle(resolvedCallTitle);
-      if (postedCanvasTitle !== finalizedCanvasTitle) {
+      // The title is built from the call title alone, so it changed exactly when that did.
+      if (postedCanvasTitleSource !== resolvedCallTitle) {
         try {
           await this.postDetailedSummaryToConversation(
             conversationId,
             callId,
             finalizedCanvasUrl,
-            finalizedCanvasTitle,
+            await buildCanvasTitle(resolvedCallTitle),
             channel.workspaceId,
             INITIAL_DETAILED_SUMMARY_CANVAS_VERSION,
           );

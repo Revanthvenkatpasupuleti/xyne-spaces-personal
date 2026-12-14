@@ -5,6 +5,13 @@ import {
   type HostRequestMessage,
 } from './artifactData.constants';
 import { API_BASE_URL } from '../../../config';
+import { refetchClientManifest } from '@xyne/shared';
+import { AxiosHeaders } from 'axios';
+import {
+  decryptResponseText,
+  encryptionRequestInterceptor,
+} from '../../../services/encryptionInterceptors';
+import { encryptSdkMutation, isStaleManifestReply, SDK_MUTATE_PATH } from './sdkMutationEncryption';
 import type { PreviewClientRef } from './useArtifactDataBridge';
 
 // The backend origin the dashboard's own api client talks to. On localhost that
@@ -28,6 +35,35 @@ interface BridgeArgs {
 /** Storage requests carry appId in their JSON body; the host owns that value. */
 const STORAGE_PREFIX = '/claw/api/v1/artifact-app-storage/';
 
+/** The SDK API, whose JSON writes are sent encrypted. */
+const SDK_API_PREFIX = '/api/sdk/v3/';
+
+/** A request header's value, whatever case the app wrote its name in. */
+function headerValue(headers: Record<string, string>, name: string): string | undefined {
+  const key = Object.keys(headers).find(k => k.toLowerCase() === name);
+  return key === undefined ? undefined : headers[key];
+}
+
+/**
+ * A JSON body for `path`, encrypted by the api client's own request interceptor; returned
+ * unchanged when the interceptor leaves it as it is (encryption off, not JSON).
+ */
+async function encryptJsonBody(method: string, path: string, body: string): Promise<string> {
+  let data: unknown;
+  try {
+    data = JSON.parse(body);
+  } catch {
+    return body;
+  }
+  const config = await encryptionRequestInterceptor({
+    method,
+    url: path,
+    data,
+    headers: new AxiosHeaders(),
+  });
+  return config.data === data ? body : JSON.stringify(config.data);
+}
+
 /** The only request headers forwarded from the (untrusted) app. Everything else
  *  the app tries to set is dropped; the host sets identity headers itself. */
 const FORWARDABLE_HEADERS = ['content-type', 'accept', 'x-route-env'];
@@ -46,6 +82,16 @@ const ALLOWED_PREFIXES = [
   // Disabled (Storage SDK)
   // STORAGE_PREFIX,
 ];
+
+/**
+ * SDK routes an app may never reach, although they are under `/api/sdk/`: transit key
+ * registration, the encryption config and server keys, and the client manifest. Run with the
+ * viewer's cookie, `transit/register` would replace the transit key kept for the dashboard's own
+ * session, and the dashboard (which registers once, at start-up) could no longer decrypt its
+ * answers. An app needs none of them: the host decrypts for it. Matched case-insensitively and
+ * across repeated slashes, as the backend's router would match them.
+ */
+const BLOCKED_SDK_PATHS = /^\/api\/sdk\/+v\d+\/+(transit|encryption-manifest)(\/|$)/i;
 
 /**
  * Runs an app's backend `fetch` calls as the current viewer.
@@ -106,6 +152,11 @@ export function useArtifactRequestBridge({ previewRef, appId }: BridgeArgs): voi
         const url = new URL(raw, window.location.origin);
         if (url.origin !== window.location.origin) return null;
         if (!ALLOWED_PREFIXES.some(prefix => url.pathname.startsWith(prefix))) return null;
+        if (
+          BLOCKED_SDK_PATHS.test(url.pathname) ||
+          BLOCKED_SDK_PATHS.test(decodeURIComponent(url.pathname))
+        )
+          return null;
         return url;
       } catch {
         return null;
@@ -214,14 +265,36 @@ export function useArtifactRequestBridge({ previewRef, appId }: BridgeArgs): voi
         // Streaming needs the raw body as it arrives, which axios cannot give.
         const controller = new AbortController();
         if (stream) streams.set(requestId, controller);
-        // eslint-disable-next-line local-rules/no-fetch-use-axios
-        const res = await fetch(target, {
-          method,
-          headers: outHeaders,
-          ...(outBody !== undefined ? { body: outBody } : {}),
-          credentials: 'include',
-          signal: controller.signal,
-        });
+        const send = (sendBody: string | undefined): Promise<Response> =>
+          // eslint-disable-next-line local-rules/no-fetch-use-axios
+          fetch(target, {
+            method,
+            headers: outHeaders,
+            ...(sendBody !== undefined ? { body: sendBody } : {}),
+            credentials: 'include',
+            signal: controller.signal,
+          });
+
+        // SDK writes are sent encrypted for the viewer, as the dashboard's own are: a
+        // `/mutate` call's fields by its mutator's manifest rule, any other JSON write to
+        // the SDK API by the api client's own request interceptor. A refusal for a stale
+        // manifest is sent once more after refetching it, re-encrypted from the app's plaintext.
+        const plainWrite =
+          outBody &&
+          ['POST', 'PUT', 'PATCH'].includes(method.toUpperCase()) &&
+          url.pathname.startsWith(SDK_API_PREFIX) &&
+          (url.pathname === SDK_MUTATE_PATH ||
+            (headerValue(outHeaders, 'content-type') ?? '').includes('json'))
+            ? outBody
+            : undefined;
+        const encryptWrite = (plain: string): Promise<string> =>
+          url.pathname === SDK_MUTATE_PATH
+            ? encryptSdkMutation(plain)
+            : encryptJsonBody(method, url.pathname, plain);
+        let res = await send(plainWrite ? await encryptWrite(plainWrite) : outBody);
+        if (plainWrite && (await isStaleManifestReply(res)) && (await refetchClientManifest())) {
+          res = await send(await encryptWrite(plainWrite));
+        }
         // Only an event stream is piped; anything else (including an error answered
         // as JSON) is one `request-result`, which a streaming app also accepts.
         if (
@@ -234,8 +307,13 @@ export function useArtifactRequestBridge({ previewRef, appId }: BridgeArgs): voi
           return;
         }
         streams.delete(requestId);
-        const text = await res.text();
-        reply(requestId, res.status, Object.fromEntries(res.headers.entries()), text);
+        const raw = await res.text();
+        const responseHeaders = Object.fromEntries(res.headers.entries());
+        const text = (responseHeaders['content-type'] ?? '').includes('json')
+          ? await decryptResponseText(raw)
+          : raw;
+        if (text !== raw) delete responseHeaders['content-length'];
+        reply(requestId, res.status, responseHeaders, text);
       } catch (err) {
         streams.delete(requestId);
         reply(requestId, 0, {}, '', err instanceof Error ? err.message : 'Request failed.');

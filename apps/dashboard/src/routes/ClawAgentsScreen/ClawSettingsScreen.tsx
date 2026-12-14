@@ -1,11 +1,11 @@
 import { ReactElement, useEffect, useId, useMemo, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+import { customEndpointsOffNote, useLlmEndpointPolicy } from '@/services/claw/llmEndpointPolicy';
+import { useSearchParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import {
   AlertCircle,
-  Bot,
   CheckCircle2,
-  ChevronRight,
   Code2,
   Copy,
   Github,
@@ -13,7 +13,6 @@ import {
   Loader2,
   Plane,
   Plug,
-  Settings,
   Sparkles,
   Trash2,
 } from 'lucide-react';
@@ -30,11 +29,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/Select';
+import { Tabs } from '@/components/ui/Tabs';
 import { useAuth } from '@/hooks/useAuth';
+import { useClawOrgManageAccess } from '@/hooks/useClawOrganization';
+import OrganizationV2 from '@/routes/AIScreen/organization/OrganizationV2';
 import { invalidateClawSettings, useClawSettings } from '@/hooks/useClawSettings';
 import {
   deleteProviderCredential,
-  deleteSubagentRouting,
   exchangeClaudeOauth,
   exchangeCodexOauth,
   initiateCopilotGitHubLogin,
@@ -48,7 +49,6 @@ import {
   type ClaudeOauthFlow,
   type CredentialHealth,
   upsertProviderCredential,
-  upsertSubagentRouting,
 } from '@/services/claw/clawSettingsService';
 import { userCredentialScope } from '@/routes/AIScreen/library/agents/detail/persona/credentials/credentialScope';
 import {
@@ -66,6 +66,7 @@ import type {
   ReasoningEffort,
 } from '@/services/claw/clawSettingsTypes';
 import LocalHarnessSection from './LocalHarnessSection';
+import { ClawDevices } from '@/components/ClawDevices/ClawDevices';
 
 const PROVIDER_META: Record<ProviderId, { name: string; description: string; icon: typeof Plane }> =
   {
@@ -111,18 +112,6 @@ const DEFAULT_BASE_URL_BY_PROVIDER: Partial<Record<ProviderId, string>> = {
 };
 /* eslint-enable @typescript-eslint/naming-convention */
 const EMPTY_CREDENTIALS: ProviderCredential[] = [];
-const EMPTY_ROUTING: Array<{ subagentName: string; provider: string }> = [];
-const EMPTY_SUBAGENTS: string[] = [];
-
-const SUBAGENT_NAMES: Record<string, string> = {
-  spaces: 'Spaces Agent',
-  bitbucket: 'Bitbucket Agent',
-  grafana: 'Grafana Agent',
-  deepwiki: 'DeepWiki Agent',
-  context7: 'Context7 Agent',
-  pgm: 'PGM Agent',
-};
-
 const DEFAULT_REASONING: ReasoningEffort = 'medium';
 
 /** Stands in for "no model chosen" — Radix Select rejects an empty value. */
@@ -276,7 +265,7 @@ const AIProvidersSection = ({
       <SectionHeader
         icon={Sparkles}
         title='AI Providers'
-        description='Connect AI services your agents can use.'
+        description='Your own keys and logins, used on Xyne’s servers. When an agent you run uses one of these providers, your key replaces the agent’s and the cost goes to you. Leave a provider empty to use the agent’s own key.'
       />
 
       {loading ? (
@@ -569,7 +558,7 @@ const CopilotConfigForm = ({
             href={device.verificationUri}
             target='_blank'
             rel='noreferrer'
-            className='text-sm font-medium text-[color:var(--mention-color)] underline underline-offset-2'
+            className='text-sm font-medium text-(--mention-color) underline underline-offset-2'
           >
             {device.verificationUri}
           </a>
@@ -601,6 +590,7 @@ const GenericProviderConfigForm = ({
   const isClaude = provider === 'claude';
   const isCodex = provider === 'codex';
   const isLitellm = provider === 'litellm';
+  const endpointsOffNote = customEndpointsOffNote(useLlmEndpointPolicy());
   // Only these two have an OAuth flow and a fetchable model catalogue; the rest
   // are plain API-key providers. LiteLLM additionally has no reasoning knob —
   // the same rules credentialForm.ts encodes for the agent-level form.
@@ -689,7 +679,8 @@ const GenericProviderConfigForm = ({
     try {
       await upsertProviderCredential(userId, provider, {
         model,
-        baseUrl,
+        // With custom endpoints off the field is disabled: clear it, so the provider's own endpoint is used.
+        baseUrl: endpointsOffNote ? '' : baseUrl,
         ...(isLitellm ? {} : { authType, reasoningEffort }),
         ...(apiKey ? { apiKey } : {}),
       });
@@ -826,7 +817,7 @@ const GenericProviderConfigForm = ({
           </div>
 
           {isOauth && isClaude && (
-            <div className='mt-2 flex flex-col gap-2 rounded-lg border border-[var(--claw-ai-border)] bg-[var(--claw-ai-surface)] px-3 py-2.5 text-xs text-[var(--claw-ai-fg)]'>
+            <div className='mt-2 flex flex-col gap-2 rounded-lg border border-(--claw-ai-border) bg-(--claw-ai-surface) px-3 py-2.5 text-xs text-(--claw-ai-fg)'>
               {!claudeFlow ? (
                 <>
                   <p>
@@ -889,7 +880,7 @@ const GenericProviderConfigForm = ({
           )}
 
           {isOauth && isCodex && (
-            <div className='mt-2 flex flex-col gap-2 rounded-lg border border-[var(--claw-ai-border)] bg-[var(--claw-ai-surface)] px-3 py-2.5 text-xs text-[var(--claw-ai-fg)]'>
+            <div className='mt-2 flex flex-col gap-2 rounded-lg border border-(--claw-ai-border) bg-(--claw-ai-surface) px-3 py-2.5 text-xs text-(--claw-ai-fg)'>
               {!codexFlow ? (
                 <Button
                   size='sm'
@@ -998,9 +989,14 @@ const GenericProviderConfigForm = ({
 
       <LabeledInput
         label='Base URL'
-        value={baseUrl}
+        value={endpointsOffNote ? '' : baseUrl}
         onChange={setBaseUrl}
-        {...(isLitellm ? { hint: 'Leave blank to use the platform LiteLLM proxy' } : {})}
+        disabled={Boolean(endpointsOffNote)}
+        {...(endpointsOffNote
+          ? { hint: endpointsOffNote }
+          : isLitellm
+            ? { hint: 'Leave blank to use the platform LiteLLM proxy' }
+            : {})}
       />
 
       {!isLitellm && (
@@ -1073,7 +1069,7 @@ const AuthMethodOption = ({
     className={cn(
       'flex min-h-16 flex-col gap-0.5 rounded-lg border px-3 py-2.5 text-left transition-colors',
       selected
-        ? 'border-[var(--claw-ai-border)] bg-[var(--claw-ai-surface)] text-[var(--claw-ai-fg)]'
+        ? 'border-(--claw-ai-border) bg-(--claw-ai-surface) text-(--claw-ai-fg)'
         : 'border-border bg-background text-foreground hover:bg-muted',
     )}
   >
@@ -1082,218 +1078,6 @@ const AuthMethodOption = ({
   </button>
 );
 
-const AgentAssignmentSection = ({
-  subagents,
-  routingMap,
-  defaultProvider,
-  availableProviders,
-  loading,
-  saving,
-  userId,
-  onMutate,
-  onSaving,
-}: {
-  subagents: string[];
-  routingMap: Map<string, string>;
-  defaultProvider: string | null;
-  availableProviders: Array<{ value: string; label: string }>;
-  loading: boolean;
-  saving: string | null;
-  userId: string;
-  onMutate: () => Promise<void>;
-  onSaving: (key: string | null) => void;
-}): ReactElement => (
-  <section>
-    <SectionHeader
-      icon={Bot}
-      title='Agent Model Assignment'
-      description='Choose which AI model powers specific agents.'
-    />
-
-    {loading ? (
-      <div className='divide-y divide-border rounded-2xl border border-border bg-muted/30'>
-        {[1, 2, 3].map(index => (
-          <div key={index} className='flex items-center justify-between gap-4 px-4 py-3.5'>
-            <div className='flex items-center gap-3'>
-              <Skeleton className='size-8 rounded-md' />
-              <div className='space-y-1.5'>
-                <Skeleton className='h-4 w-32' />
-                <Skeleton className='h-3 w-48' />
-              </div>
-            </div>
-            <Skeleton className='h-9 w-48' />
-          </div>
-        ))}
-      </div>
-    ) : (
-      <div className='divide-y divide-border rounded-2xl border border-border bg-muted/30'>
-        {subagents.map(name => (
-          <AgentAssignmentRow
-            key={name}
-            name={name}
-            displayName={
-              SUBAGENT_NAMES[name] ?? `${name.charAt(0).toUpperCase()}${name.slice(1)} Agent`
-            }
-            currentProvider={routingMap.get(name) ?? 'default'}
-            defaultProviderName={defaultProvider ? providerDisplayName(defaultProvider) : null}
-            availableProviders={availableProviders}
-            disabled={saving === `sa:${name}`}
-            onChange={provider => {
-              void (async (): Promise<void> => {
-                onSaving(`sa:${name}`);
-                try {
-                  if (provider === 'default') {
-                    await deleteSubagentRouting(userId, name);
-                  } else {
-                    await upsertSubagentRouting(userId, name, provider);
-                  }
-                  await onMutate();
-                  toast.success('Agent assignment saved');
-                } catch (err) {
-                  toast.error(errMsg(err, 'Save failed'));
-                } finally {
-                  onSaving(null);
-                }
-              })();
-            }}
-          />
-        ))}
-      </div>
-    )}
-  </section>
-);
-
-const AgentAssignmentRow = ({
-  name,
-  displayName,
-  currentProvider,
-  defaultProviderName,
-  availableProviders,
-  disabled,
-  onChange,
-}: {
-  name: string;
-  displayName: string;
-  currentProvider: string;
-  defaultProviderName: string | null;
-  availableProviders: Array<{ value: string; label: string }>;
-  disabled: boolean;
-  onChange: (provider: string) => void;
-}): ReactElement => {
-  const availableValues = useMemo(
-    () => new Set(availableProviders.map(provider => provider.value)),
-    [availableProviders],
-  );
-  const selectValue = availableValues.has(currentProvider) ? currentProvider : 'default';
-  const isInherited = selectValue === 'default';
-  const selectedProvider = isInherited ? null : providerDisplayName(selectValue);
-
-  return (
-    <div
-      data-testid={`claw-settings-agent-row-${name}`}
-      className={cn(
-        'flex items-center justify-between gap-4 px-4 py-3.5 transition-colors',
-        isInherited ? 'bg-transparent' : 'bg-[var(--claw-ai-surface)]/60',
-      )}
-    >
-      <div className='flex min-w-0 flex-1 items-center gap-3'>
-        <div className='flex size-8 shrink-0 items-center justify-center rounded-md bg-background text-muted-foreground'>
-          <Bot className='size-4' />
-        </div>
-        <div className='min-w-0'>
-          <p className='truncate text-sm font-medium text-foreground'>{displayName}</p>
-          {isInherited && defaultProviderName && (
-            <p className='text-xs text-muted-foreground'>
-              Inherited from Main Agent{' '}
-              <span className='font-medium text-foreground'>({defaultProviderName})</span>
-            </p>
-          )}
-          {isInherited && !defaultProviderName && (
-            <p className='text-xs text-muted-foreground'>No default provider connected</p>
-          )}
-          {!isInherited && selectedProvider && (
-            <p className='text-xs text-[var(--claw-ai-fg)]'>Uses {selectedProvider}</p>
-          )}
-        </div>
-      </div>
-
-      <div className='w-56 shrink-0'>
-        <Select value={selectValue} onValueChange={onChange} disabled={disabled}>
-          <SelectTrigger size='sm' className='w-full bg-background'>
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {availableProviders.map(provider => (
-              <SelectItem key={provider.value} value={provider.value}>
-                {provider.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
-    </div>
-  );
-};
-
-const AdvancedSettingsSection = (): ReactElement => {
-  const [expanded, setExpanded] = useState(false);
-
-  return (
-    <section>
-      <SectionHeader
-        icon={Settings}
-        title='Advanced Settings'
-        description='Execution limits, fallback providers, sandbox settings, and more.'
-      />
-
-      <button
-        type='button'
-        onClick={() => setExpanded(value => !value)}
-        data-track-category='claw-settings'
-        data-track-name='ToggleAdvancedSettings'
-        className='flex w-full items-center justify-between gap-3 rounded-2xl border border-border bg-muted/30 px-4 py-3 text-left transition-colors hover:bg-muted'
-      >
-        <div>
-          <p className='text-sm font-medium text-foreground'>Advanced options</p>
-          <p className='text-xs text-muted-foreground'>
-            Execution limits, approval rules, fallback providers, sandbox settings, token priority
-          </p>
-        </div>
-        <ChevronRight
-          className={cn(
-            'size-4 shrink-0 text-muted-foreground transition-transform',
-            expanded && 'rotate-90',
-          )}
-        />
-      </button>
-
-      {expanded && (
-        <div className='mt-3 rounded-2xl border border-border bg-muted/30 p-6'>
-          <p className='text-sm text-muted-foreground'>
-            Advanced settings will be available in a future release.
-          </p>
-          <div className='mt-4 grid grid-cols-2 gap-3 opacity-60 lg:grid-cols-3'>
-            {[
-              'Execution Limits',
-              'Approval Rules',
-              'Fallback Providers',
-              'Sandbox Settings',
-              'Token Priority',
-            ].map(label => (
-              <div
-                key={label}
-                className='flex min-h-12 items-center justify-center rounded-lg border border-dashed border-border bg-background px-4 py-3 text-center'
-              >
-                <p className='text-xs font-medium text-muted-foreground'>{label}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-    </section>
-  );
-};
-
 const LabeledInput = ({
   label,
   value,
@@ -1301,6 +1085,7 @@ const LabeledInput = ({
   type = 'text',
   placeholder,
   hint,
+  disabled = false,
 }: {
   label: string;
   value: string;
@@ -1308,6 +1093,7 @@ const LabeledInput = ({
   type?: string;
   placeholder?: string;
   hint?: string | undefined;
+  disabled?: boolean;
 }): ReactElement => (
   <LabeledInputInner
     label={label}
@@ -1316,6 +1102,7 @@ const LabeledInput = ({
     type={type}
     placeholder={placeholder}
     hint={hint}
+    disabled={disabled}
   />
 );
 
@@ -1326,6 +1113,7 @@ const LabeledInputInner = ({
   type,
   placeholder,
   hint,
+  disabled,
 }: {
   label: string;
   value: string;
@@ -1333,6 +1121,7 @@ const LabeledInputInner = ({
   type: string;
   placeholder?: string | undefined;
   hint?: string | undefined;
+  disabled: boolean;
 }): ReactElement => {
   const id = useId();
   return (
@@ -1346,8 +1135,14 @@ const LabeledInputInner = ({
         value={value}
         onChange={event => onChange(event.target.value)}
         placeholder={placeholder}
+        disabled={disabled}
+        aria-describedby={hint ? `${id}-hint` : undefined}
       />
-      {hint && <p className='mt-1 text-xs text-muted-foreground'>{hint}</p>}
+      {hint && (
+        <p id={`${id}-hint`} className='mt-1 text-xs text-muted-foreground'>
+          {hint}
+        </p>
+      )}
     </div>
   );
 };
@@ -1394,38 +1189,33 @@ async function listProviderCredentialsForDialog(
   return credentials.find(credential => credential.provider === provider);
 }
 
+const SETTINGS_TABS = [
+  { id: 'personal', label: 'Personal' },
+  { id: 'organization', label: 'Organization' },
+];
+
 const ClawSettingsScreen = (): ReactElement => {
   const { user } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
+  // Organization is for its owners and admins, as the sidebar entry it replaced was.
+  const { canManage: canManageOrg } = useClawOrgManageAccess();
+  const tab =
+    canManageOrg && searchParams.get('tab') === 'organization' ? 'organization' : 'personal';
+  const setTab = (next: string): void => {
+    // The organization view's own params (`view`, `q`) don't carry over.
+    setSearchParams(next === 'organization' ? { tab: next } : {}, { replace: true });
+  };
   const userId = user?.id ?? '';
   const queryClient = useQueryClient();
   const { data, isLoading, isError, error } = useClawSettings();
-  const [saving, setSaving] = useState<string | null>(null);
 
   const credentials = data?.credentials ?? EMPTY_CREDENTIALS;
-  const routing = data?.routing ?? EMPTY_ROUTING;
-  const subagents = data?.subagents ?? EMPTY_SUBAGENTS;
-
-  const routingMap = useMemo(
-    () => new Map(routing.map(route => [route.subagentName, route.provider])),
-    [routing],
-  );
   const connectedProviders = useMemo(
     () =>
       credentials.filter(credential => credential.hasApiKey).map(credential => credential.provider),
     [credentials],
   );
   const defaultProvider = connectedProviders[0] ?? null;
-  const availableProviders = useMemo(
-    () => [
-      { value: 'default', label: 'Uses Main Agent Model' },
-      ...connectedProviders.map(provider => ({
-        value: provider,
-        label: providerDisplayName(provider),
-      })),
-    ],
-    [connectedProviders],
-  );
-
   const invalidateSettings = async (): Promise<void> => {
     await invalidateClawSettings(queryClient, userId);
     await queryClient.invalidateQueries({
@@ -1436,41 +1226,48 @@ const ClawSettingsScreen = (): ReactElement => {
 
   return (
     <div className='mx-auto w-full max-w-5xl px-6 pt-4 pb-16'>
-      <div className='mb-6 flex flex-col gap-1'>
+      <div className='mb-6 flex flex-col gap-3'>
         <h1 className='text-lg font-semibold text-foreground'>Settings</h1>
-        <p className='text-sm text-muted-foreground'>
-          Connect this machine, configure AI providers, and assign agent models.
-        </p>
+        {canManageOrg && (
+          <Tabs
+            items={SETTINGS_TABS}
+            activeId={tab}
+            onSelect={setTab}
+            trackCategory='Claw Settings'
+            trackPrefix='Settings tab'
+          />
+        )}
+        {tab === 'personal' && (
+          <p className='text-sm text-muted-foreground'>
+            Your own AI setup. It applies only to runs you start; an agent&apos;s shared keys are on
+            its Model card.
+          </p>
+        )}
       </div>
 
-      {isError && (
-        <div className='mb-6 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive'>
-          {error?.message ?? 'Failed to load settings'}
-        </div>
+      {tab === 'organization' ? (
+        <OrganizationV2 />
+      ) : (
+        <>
+          {isError && (
+            <div className='mb-6 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive'>
+              {error?.message ?? 'Failed to load settings'}
+            </div>
+          )}
+
+          <div className='space-y-8'>
+            <LocalHarnessSection />
+            <AIProvidersSection
+              credentials={credentials}
+              defaultProvider={defaultProvider}
+              loading={isLoading}
+              userId={userId}
+              onMutate={invalidateSettings}
+            />
+            <ClawDevices />
+          </div>
+        </>
       )}
-
-      <div className='space-y-8'>
-        <LocalHarnessSection />
-        <AIProvidersSection
-          credentials={credentials}
-          defaultProvider={defaultProvider}
-          loading={isLoading}
-          userId={userId}
-          onMutate={invalidateSettings}
-        />
-        <AgentAssignmentSection
-          subagents={subagents}
-          routingMap={routingMap}
-          defaultProvider={defaultProvider}
-          availableProviders={availableProviders}
-          loading={isLoading}
-          saving={saving}
-          userId={userId}
-          onMutate={invalidateSettings}
-          onSaving={setSaving}
-        />
-        <AdvancedSettingsSection />
-      </div>
     </div>
   );
 };
